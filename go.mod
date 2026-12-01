@@ -54,7 +54,7 @@ require (
 	go.lumeweb.com/portal-plugin-quota v0.1.0
 	go.lumeweb.com/portal-router v0.7.7
 	go.lumeweb.com/queryutil v0.3.27
-	go.lumeweb.com/web/go/portal-plugin-ipfs v0.0.0-20260921145210-452f6c7da66c
+	go.lumeweb.com/web/go/portal-plugin-ipfs v0.0.0-20261201150058-1bb5355911d1
 	go.uber.org/zap v1.28.0
 	golang.org/x/crypto v0.57.0
 	gopkg.in/yaml.v3 v3.0.1
@@ -160,7 +160,7 @@ require (
 	github.com/gammazero/deque v1.2.1 // indirect
 	github.com/getkin/kin-openapi v0.144.0 // indirect
 	github.com/ghodss/yaml v1.0.0 // indirect
-	github.com/glebarez/go-sqlite v1.22.0 // indirect
+	github.com/glebarez/go-sqlite v1.22.0
 	github.com/glebarez/sqlite v1.11.0 // indirect
 	github.com/go-co-op/gocron/v2 v2.22.0 // indirect
 	github.com/go-faster/city v1.0.1 // indirect
@@ -319,9 +319,9 @@ require (
 	go.lumeweb.com/event/v2 v2.1.0 // indirect
 	go.lumeweb.com/gswagger v0.20.12
 	go.lumeweb.com/ipfs-sdk/dnsname v0.1.64
-	go.lumeweb.com/web/go/portal-dashboard v0.0.0-20260921145210-452f6c7da66c // indirect
-	go.lumeweb.com/web/go/portal-plugin-core v0.0.0-20260921145210-452f6c7da66c // indirect
-	go.lumeweb.com/web/go/portal-plugin-dashboard v0.0.0-20260921145210-452f6c7da66c // indirect
+	go.lumeweb.com/web/go/portal-dashboard v0.0.0-20261201150058-1bb5355911d1 // indirect
+	go.lumeweb.com/web/go/portal-plugin-core v0.0.0-20261201150058-1bb5355911d1 // indirect
+	go.lumeweb.com/web/go/portal-plugin-dashboard v0.0.0-20261201150058-1bb5355911d1 // indirect
 	go.opentelemetry.io/auto/sdk v1.2.1 // indirect
 	go.opentelemetry.io/contrib/bridges/otelzap v0.20.1 // indirect
 	go.opentelemetry.io/otel v1.46.0
