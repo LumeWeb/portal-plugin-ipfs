@@ -952,9 +952,26 @@ func TestAPI_GetWebsite(t *testing.T) {
 
 			mockWebsiteService := core.GetService[*mocks.MockWebsiteService](ctx, pluginCore.WEBSITE_SERVICE)
 
-			mockWebsiteService.EXPECT().GetWebsite(mock.Anything, userID, uint(999)).Return(nil, gorm.ErrRecordNotFound)
+			// GetWebsite reports a missing or soft-deleted row as (nil, nil), so
+			// the handler must not dereference the result.
+			mockWebsiteService.EXPECT().GetWebsite(mock.Anything, userID, uint(999)).Return(nil, nil)
 
 			rec := helper.makeAuthenticatedRequest(http.MethodGet, "/api/websites/999", token, nil)
+
+			assert.Equal(t, http.StatusNotFound, rec.Code)
+		}, TestOptions)
+	})
+
+	t.Run("error_service_failure", func(t *testing.T) {
+		coreTesting.RunTestCase(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+			helper := newMockHelper(t, ctx)
+			token, userID := helper.SetupAuthenticatedTestWithCID(cid.MustParse(TestCID))
+
+			mockWebsiteService := core.GetService[*mocks.MockWebsiteService](ctx, pluginCore.WEBSITE_SERVICE)
+
+			mockWebsiteService.EXPECT().GetWebsite(mock.Anything, userID, uint(1)).Return(nil, errors.New("database unavailable"))
+
+			rec := helper.makeAuthenticatedRequest(http.MethodGet, "/api/websites/1", token, nil)
 
 			assert.Equal(t, http.StatusInternalServerError, rec.Code)
 		}, TestOptions)
@@ -1601,6 +1618,24 @@ func TestAPI_ValidateWebsiteDNS(t *testing.T) {
 			rec := helper.makeAuthenticatedRequest(http.MethodPost, "/api/websites/1/validate", token, nil)
 
 			assert.Equal(t, http.StatusInternalServerError, rec.Code)
+		}, TestOptions)
+	})
+
+	t.Run("error_website_not_found", func(t *testing.T) {
+		coreTesting.RunTestCase(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+			helper := newMockHelper(t, ctx)
+			token, userID := helper.SetupAuthenticatedTestWithCID(cid.MustParse(TestCID))
+
+			mockWebsiteService := core.GetService[*mocks.MockWebsiteService](ctx, pluginCore.WEBSITE_SERVICE)
+
+			mockWebsiteService.EXPECT().ValidateDNS(mock.Anything, userID, uint(1)).Return(pluginCore.ValidateDNSResult{Valid: true, Message: "DNS validation successful", Reason: pluginCore.ValidationReasonValidated}, nil)
+			// The website can vanish between ValidateDNS and the follow-up
+			// load (nil, nil), which must not be dereferenced.
+			mockWebsiteService.EXPECT().GetWebsite(mock.Anything, userID, uint(1)).Return(nil, nil)
+
+			rec := helper.makeAuthenticatedRequest(http.MethodPost, "/api/websites/1/validate", token, nil)
+
+			assert.Equal(t, http.StatusNotFound, rec.Code)
 		}, TestOptions)
 	})
 

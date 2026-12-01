@@ -560,6 +560,12 @@ func (a *API) getWebsite(c echo.Context) error {
 		apiErr := NewError(ErrKeyFileProcessingFailed, err)
 		return ctx.Error(apiErr, apiErr.HttpStatus())
 	}
+	// GetWebsite reports a missing or soft-deleted row as (nil, nil) rather
+	// than a not-found error, so the result must be checked before use.
+	if website == nil {
+		apiErr := NewError(pluginEvents.ErrWebsiteNotFound, fmt.Errorf("website not found: %d", websiteID))
+		return ctx.Error(apiErr, http.StatusNotFound)
+	}
 
 	// Check if website is broken or deleted and return 410 Gone
 	isBroken := website.Status == string(pluginDb.WebsiteStatusBroken)
@@ -858,6 +864,12 @@ func (a *API) validateWebsiteDNS(c echo.Context) error {
 		a.Logger().Error("Failed to get website after validation", zap.Error(err))
 		apiErr := NewError(ErrKeyPinFetchFailed, err)
 		return ctx.Error(apiErr, apiErr.HttpStatus())
+	}
+	// The website can disappear between validation and this load; GetWebsite
+	// signals that as (nil, nil), which must not be dereferenced.
+	if website == nil {
+		apiErr := NewError(pluginEvents.ErrWebsiteNotFound, fmt.Errorf("website not found: %d", websiteID))
+		return ctx.Error(apiErr, http.StatusNotFound)
 	}
 
 	primary, perr := a.websiteService.GetApexDomainBinding(reqCtx, website.ID)
