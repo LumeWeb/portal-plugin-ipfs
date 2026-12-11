@@ -6,7 +6,7 @@ require (
 	github.com/Oudwins/zog v0.22.2
 	github.com/apt304/sse-go v0.0.3
 	github.com/avast/retry-go/v5 v5.0.0
-	github.com/bits-and-blooms/bloom/v3 v3.7.1
+	github.com/bits-and-blooms/bloom/v3 v3.7.2
 	github.com/bwesterb/go-zonefile v1.0.1
 	github.com/dnslink-std/go v0.6.0
 	github.com/docker/go-units v0.5.0
@@ -130,7 +130,7 @@ require (
 	github.com/bahlo/generic-list-go v0.2.0 // indirect
 	github.com/benbjohnson/clock v1.3.5 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
-	github.com/bits-and-blooms/bitset v1.24.2 // indirect
+	github.com/bits-and-blooms/bitset v1.24.4 // indirect
 	github.com/bmatcuk/doublestar/v4 v4.9.1 // indirect
 	github.com/bodgit/plumbing v1.3.0 // indirect
 	github.com/bodgit/sevenzip v1.6.1 // indirect
