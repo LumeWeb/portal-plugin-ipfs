@@ -128,7 +128,7 @@ func TestAPI_handleIPFSGet(t *testing.T) {
 			Protocol: "ipfs",
 			Size:     1024,
 		}
-		uploadSvc.EXPECT().GetUpload(mock.Anything, internal.NewIPFSHash(testCID)).Return(testUpload, nil)
+		uploadSvc.EXPECT().GetUpload(mock.Anything, mock.Anything, internal.NewIPFSHash(testCID)).Return(testUpload, nil)
 
 		// Mock GetBlock to return a mock node for the test CID
 		testData := []byte("tornadocash")

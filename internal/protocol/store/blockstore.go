@@ -163,7 +163,7 @@ func (bs *BlockStore) Get(ctx context.Context, c cid.Cid) (blocks.Block, error) 
 	// Emit download completion event with upload tracking
 	// Only emit if we can successfully retrieve upload information
 	if !pc.IsQuotaCheckSkipped(ctx) {
-		upload, err := bs.upload.GetUpload(ctx, internal.NewIPFSHash(c))
+		upload, err := bs.upload.GetUpload(ctx, internal.ProtocolName, internal.NewIPFSHash(c))
 		if err != nil {
 			bs.log.Debug("Failed to get upload for download tracking, skipping event emission",
 				zap.Stringer("cid", c),

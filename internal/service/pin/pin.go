@@ -331,7 +331,7 @@ func (s *PinServiceDefault) DeletePin(ctx context.Context, requestID types.Binar
 
 				// Get the core pin before deleting it for event emission
 				hash := internal.NewIPFSHash(c)
-				corePin, err := s.pinSvc.GetPinByHash(ctx, hash, pin.UserID)
+				corePin, err := s.pinSvc.GetPinByHash(ctx, internal.ProtocolName, hash, pin.UserID)
 				if err != nil {
 					s.Logger().Warn("Failed to get core pin for unpin event",
 						zap.Error(err),
@@ -339,7 +339,7 @@ func (s *PinServiceDefault) DeletePin(ctx context.Context, requestID types.Binar
 						zap.Uint("user_id", pin.UserID))
 				}
 
-				if err := s.pinSvc.DeletePinByHash(ctx, hash, pin.UserID); err != nil {
+				if err := s.pinSvc.DeletePinByHash(ctx, internal.ProtocolName, hash, pin.UserID); err != nil {
 					s.Logger().Error("Failed to unpin CID in core",
 						zap.Error(err),
 						zap.Stringer("cid", c),

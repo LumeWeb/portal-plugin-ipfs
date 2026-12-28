@@ -24,10 +24,19 @@ func NewMockWebsiteService(t interface {
 	mock.TestingT
 	Cleanup(func())
 }) *MockWebsiteService {
+	if helper, ok := t.(interface{ Helper() }); ok {
+		helper.Helper()
+	}
+
 	mock := &MockWebsiteService{}
 	mock.Mock.Test(t)
 
-	t.Cleanup(func() { mock.AssertExpectations(t) })
+	t.Cleanup(func() {
+		if helper, ok := t.(interface{ Helper() }); ok {
+			helper.Helper()
+		}
+		mock.AssertExpectations(t)
+	})
 
 	return mock
 }
@@ -607,8 +616,8 @@ func (_c *MockWebsiteService_GetConfig_Call) Run(run func()) *MockWebsiteService
 	return _c
 }
 
-func (_c *MockWebsiteService_GetConfig_Call) Return(v any, err error) *MockWebsiteService_GetConfig_Call {
-	_c.Call.Return(v, err)
+func (_c *MockWebsiteService_GetConfig_Call) Return(anyMoqParam any, err error) *MockWebsiteService_GetConfig_Call {
+	_c.Call.Return(anyMoqParam, err)
 	return _c
 }
 
