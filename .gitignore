@@ -24,3 +24,7 @@ node_modules
 pnpm-lock.yaml
 .aider*
 .hermes/
+# planning notes stay local
+*.md
+!README.md
+!AGENTS.md
