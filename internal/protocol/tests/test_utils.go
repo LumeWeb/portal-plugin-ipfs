@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"time"
 
+	"go.lumeweb.com/portal-plugin-ipfs/internal"
 	"go.lumeweb.com/portal-plugin-ipfs/internal/plugin"
 	coreTesting "go.lumeweb.com/portal/core/testing"
 	serviceTesting "go.lumeweb.com/portal/service/testing"
@@ -14,6 +15,13 @@ import (
 
 func GetStandardTestOptions() []coreTesting.TestContextBuilderOption {
 	return []coreTesting.TestContextBuilderOption{
+		// Register hash verifiers from inside a builder option: the harness resets
+		// the global registry during setup, so earlier registration would be wiped.
+		// Production registers in the plugin entrypoint's init.
+		func(ctx coreTesting.TestContext) (coreTesting.TestContext, error) {
+			internal.RegisterHashes()
+			return ctx, nil
+		},
 		serviceTesting.PresetE2E(),
 		func(ctx coreTesting.TestContext) (coreTesting.TestContext, error) {
 			coreTesting.EnableCron()

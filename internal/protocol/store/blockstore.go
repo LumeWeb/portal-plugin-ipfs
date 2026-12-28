@@ -256,12 +256,12 @@ func (bs *BlockStore) GetSize(ctx context.Context, c cid.Cid) (int, error) {
 	return int(size), nil
 }
 
-// Put stores a block in the uploading user's shared space, then queues its
-// metadata for batching. Identity must be present in the context; writes
-// without one are rejected before any storage call (ErrBlockUserRequired).
-// One UploadObject call carries UserID + ReaderFactory through the facade,
-// which owns cache-hit short-circuiting and space routing; metadata always
-// decodes the uploaded bytes. Import failures warn, other errors abort.
+// Put verifies bytes against the CID, stores in the uploading user's shared
+// space, then queues metadata for batching. Identity and verification fail
+// before any storage call — unverified bytes never reach storage, metadata,
+// pins or serving. One UploadObject call carries UserID + ReaderFactory (the
+// facade owns cache-hit short-circuiting and space routing); metadata always
+// decodes the verified bytes. Import failures warn, other errors abort.
 func (bs *BlockStore) Put(ctx context.Context, b blocks.Block) error {
 	ctx, span := core.TraceMethod(ctx, "BlockStore.Put",
 		core.WithAttributes(attribute.String("cid", b.Cid().String())))
@@ -279,6 +279,13 @@ func (bs *BlockStore) Put(ctx context.Context, b blocks.Block) error {
 	userID, ok := pc.GetUploadUser(ctx)
 	if !ok || userID == 0 {
 		return fmt.Errorf("%w: block %s", ErrBlockUserRequired, b.Cid())
+	}
+
+	// Verify before storing: unverified bytes never reach storage, metadata, or
+	// serving. The block queue collects InvalidBlockError results (metric +
+	// reporting); a corrupt root is caught later by the root gate.
+	if err := VerifyBlock(b); err != nil {
+		return err
 	}
 
 	start := time.Now()

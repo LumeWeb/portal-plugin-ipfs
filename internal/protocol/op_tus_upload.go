@@ -83,7 +83,7 @@ func handleTUSUpload(p core.Protocol) func(ctx context.Context, helper core.Oper
 		defer processor.Release()
 
 		// Process blocks and create reservations
-		allCids, rootCids, reservations, err := processUploadAndCreateReservations(ctx, helper, processor, protoNode, *request.UserID)
+		allCids, rootCids, invalidCIDs, reservations, err := processUploadAndCreateReservations(ctx, helper, processor, protoNode, *request.UserID)
 		if err != nil {
 			return err
 		}
@@ -91,7 +91,7 @@ func handleTUSUpload(p core.Protocol) func(ctx context.Context, helper core.Oper
 		// Process with services
 		metaStore := protoNode.GetMetadataStore()
 		pinName := getTUSPinName(ctx, tusHandler, proto, tsReq.TUSUploadID)
-		ipfsPin, err := processUploadWithServices(ctx, helper, p, allCids, rootCids, *request.UserID, reservations, request, metaStore, pinName)
+		ipfsPin, err := processUploadWithServices(ctx, helper, p, allCids, rootCids, invalidCIDs, *request.UserID, reservations, request, metaStore, pinName)
 		if err != nil {
 			// processUploadWithServices releases reservations on all internal error paths.
 			// Calling ReleaseBlockReservationsMap here would double-release.
@@ -216,22 +216,22 @@ func createUploadProcessor(ctx context.Context, format contentArchive.Format, re
 }
 
 // processUploadAndCreateReservations processes the upload and creates block reservations
-func processUploadAndCreateReservations(ctx context.Context, helper core.OperationHelper, processor BlockProcessor, proto ProtoNode, userID uint) ([]cid.Cid, []cid.Cid, map[cid.Cid]*quota.BlockReservations, error) {
+func processUploadAndCreateReservations(ctx context.Context, helper core.OperationHelper, processor BlockProcessor, proto ProtoNode, userID uint) ([]cid.Cid, []cid.Cid, []cid.Cid, map[cid.Cid]*quota.BlockReservations, error) {
 	// Carry the uploading user's identity through block storage so every block
 	// write is attributed to this user's shared space.
 	ctx = pc.UploadUserOption(ctx, userID)
 
-	allCids, rootCids, err := ProcessBlocks(helper.Context(), ctx, processor, proto.GetBlockstoreFlusher())
+	allCids, rootCids, invalidCIDs, err := ProcessBlocks(helper.Context(), ctx, processor, proto.GetBlockstoreFlusher())
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to process upload: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("failed to process upload: %w", err)
 	}
 
 	reservations, err := CreatePerBlockReservations(ctx, helper.Context(), proto, allCids, userID)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 
-	return allCids, rootCids, reservations, nil
+	return allCids, rootCids, invalidCIDs, reservations, nil
 }
 
 // getTUSPinName extracts an optional custom pin name from the TUS upload
@@ -261,7 +261,7 @@ func getTUSPinName(ctx context.Context, tusHandler core.TusHandler, proto core.S
 }
 
 // processUploadWithServices processes the upload using upload and pin services
-func processUploadWithServices(ctx context.Context, helper core.OperationHelper, p core.Protocol, allCids []cid.Cid, rootCids []cid.Cid, userID uint, reservations map[cid.Cid]*quota.BlockReservations, request *models.Request, metaStore pluginCore.MetadataStore, name string) (*pluginDb.IPFSPin, error) {
+func processUploadWithServices(ctx context.Context, helper core.OperationHelper, p core.Protocol, allCids []cid.Cid, rootCids []cid.Cid, invalidCIDs []cid.Cid, userID uint, reservations map[cid.Cid]*quota.BlockReservations, request *models.Request, metaStore pluginCore.MetadataStore, name string) (*pluginDb.IPFSPin, error) {
 	uploadSvc := core.GetService[pluginCore.UploadService](helper.Context(), pluginCore.UPLOAD_SERVICE)
 	if uploadSvc == nil {
 		helper.Logger().Error("Upload service not available")
@@ -290,6 +290,22 @@ func processUploadWithServices(ctx context.Context, helper core.OperationHelper,
 	if pinSvc == nil {
 		quota.ReleaseBlockReservationsMap(reservations)
 		return nil, fmt.Errorf("pin service not available: cannot update pin status")
+	}
+
+	// A block that failed verification leaves the DAG incomplete; never promote a
+	// pin whose upload dropped blocks, even if the root itself verified.
+	if len(invalidCIDs) > 0 {
+		quota.ReleaseBlockReservationsMap(reservations)
+		failRootPin(ctx, pinSvc, ipfsPin, helper.Logger())
+		return nil, fmt.Errorf("upload contains %d block(s) that failed CID verification; pin marked failed", len(invalidCIDs))
+	}
+
+	// Root gate: same promotion rule as the POST flow — pinned only when the
+	// root verified or is canonically ready; otherwise mark the pin failed.
+	if !rootVerified(ctx, metaStore, rootCids[0], allCids) {
+		quota.ReleaseBlockReservationsMap(reservations)
+		failRootPin(ctx, pinSvc, ipfsPin, helper.Logger())
+		return nil, fmt.Errorf("root block %s failed verification; pin marked failed", rootCids[0])
 	}
 
 	err = pinSvc.UpdatePinStatus(ctx, ipfsPin.RequestID, pluginDb.PinningStatusPinned, nil)

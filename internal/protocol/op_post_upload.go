@@ -146,7 +146,7 @@ func (h *PostUploadOperationHandler) Execute(ctx context.Context, req *models.Re
 		h.Logger().Warn("Failed to update progress", zap.Error(err))
 	}
 
-	allCids, rootCids, err := ProcessBlocks(h.Context(), ctx, processor, h.Protocol().(ProtoNode).GetBlockstoreFlusher())
+	allCids, rootCids, invalidCIDs, err := ProcessBlocks(h.Context(), ctx, processor, h.Protocol().(ProtoNode).GetBlockstoreFlusher())
 	if err != nil {
 		return fmt.Errorf("failed to process CIDs from upload: %w", err)
 	}
@@ -192,8 +192,26 @@ func (h *PostUploadOperationHandler) Execute(ctx context.Context, req *models.Re
 		h.Logger().Warn("Failed to update progress", zap.Error(err))
 	}
 
-	// Update pin status to pinned
 	pinSvc := core.GetService[pluginCore.IPFSPinService](h.Context(), pluginCore.PIN_SERVICE)
+
+	// A block that failed verification leaves the DAG incomplete; never promote a
+	// pin whose upload dropped blocks, even if the root itself verified.
+	if len(invalidCIDs) > 0 {
+		quota.ReleaseBlockReservationsMap(reservations)
+		failRootPin(ctx, pinSvc, ipfsPin, h.Logger())
+		return fmt.Errorf("upload contains %d block(s) that failed CID verification; pin marked failed", len(invalidCIDs))
+	}
+
+	// Root gate: promote to pinned only when the root block verified — present
+	// in this workflow's verified set or canonically ready in the block store —
+	// otherwise mark the pin failed and report.
+	if !rootVerified(ctx, proto.GetMetadataStore(), rootCids[0], allCids) {
+		quota.ReleaseBlockReservationsMap(reservations)
+		failRootPin(ctx, pinSvc, ipfsPin, h.Logger())
+		return fmt.Errorf("root block %s failed verification; pin marked failed", rootCids[0])
+	}
+
+	// Update pin status to pinned
 	if pinSvc != nil {
 		err = pinSvc.UpdatePinStatus(ctx, ipfsPin.RequestID, db.PinningStatusPinned, nil)
 		if err != nil {
@@ -376,6 +394,34 @@ func (h *PostUploadOperationHandler) createRootPin(ctx context.Context, rootCid 
 		return nil, fmt.Errorf("failed to create root pin: %w", err)
 	}
 	return ipfsPin, nil
+}
+
+// rootVerified reports whether the root CID is verified for pin promotion
+// present in this workflow's verified done set, or canonically ready in the
+// block store (a metadata row from an earlier verified store).
+func rootVerified(ctx context.Context, metaStore pluginCore.MetadataStore, rootCid cid.Cid, allCids []cid.Cid) bool {
+	for _, c := range allCids {
+		if c.Equals(rootCid) {
+			return true
+		}
+	}
+	if metaStore != nil {
+		if err := metaStore.BlockExists(ctx, rootCid); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// failRootPin marks the pin failed when root verification fails. It is
+// best-effort: the caller reports the failure even if the status update fails.
+func failRootPin(ctx context.Context, pinSvc pluginCore.IPFSPinService, pin *db.IPFSPin, logger *core.Logger) {
+	if pinSvc == nil || pin == nil {
+		return
+	}
+	if err := pinSvc.UpdatePinStatus(ctx, pin.RequestID, db.PinningStatusFailed, nil); err != nil {
+		logger.Error("Failed to mark root pin failed", zap.Error(err))
+	}
 }
 
 // updateWorkflow updates workflow data with pin information
