@@ -72,7 +72,11 @@ func handleTUSUpload(p core.Protocol) func(ctx context.Context, helper core.Oper
 
 		// Create processor
 		protoNode := p.(ProtoNode)
-		processor, err := createUploadProcessor(uploadedFormat, reader, protoNode, helper.Logger())
+		// Carry the uploading user's identity into the processor context: block
+		// writes performed during packaging (UnixFS generator, DAG service adds)
+		// must be attributed to this user's space.
+		procCtx := pc.UploadUserOption(ctx, *request.UserID)
+		processor, err := createUploadProcessor(procCtx, uploadedFormat, reader, protoNode, helper.Logger())
 		if err != nil {
 			return err
 		}
@@ -194,8 +198,10 @@ func validateUploadQuotas(coreCtx core.Context, userID uint, dagSize uint64) err
 	return nil
 }
 
-// createUploadProcessor creates the appropriate processor based on the upload format
-func createUploadProcessor(format contentArchive.Format, reader io.ReadCloser, proto ProtoNode, logger *core.Logger) (BlockProcessor, error) {
+// createUploadProcessor creates the appropriate processor based on the upload format.
+// ctx carries the uploading user's identity for processors whose packaging
+// writes go straight to block storage (single-file processor).
+func createUploadProcessor(ctx context.Context, format contentArchive.Format, reader io.ReadCloser, proto ProtoNode, logger *core.Logger) (BlockProcessor, error) {
 	if format.IsUploadFormat() {
 		// CAR format
 		return NewCARBlockProcessor(reader)
@@ -206,11 +212,15 @@ func createUploadProcessor(format contentArchive.Format, reader io.ReadCloser, p
 	}
 
 	// Single file format
-	return createFileProcessorForTUS(reader, proto, logger)
+	return createFileProcessorForTUS(ctx, reader, proto, logger)
 }
 
 // processUploadAndCreateReservations processes the upload and creates block reservations
 func processUploadAndCreateReservations(ctx context.Context, helper core.OperationHelper, processor BlockProcessor, proto ProtoNode, userID uint) ([]cid.Cid, []cid.Cid, map[cid.Cid]*quota.BlockReservations, error) {
+	// Carry the uploading user's identity through block storage so every block
+	// write is attributed to this user's shared space.
+	ctx = pc.UploadUserOption(ctx, userID)
+
 	allCids, rootCids, err := ProcessBlocks(helper.Context(), ctx, processor, proto.GetBlockstoreFlusher())
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to process upload: %w", err)

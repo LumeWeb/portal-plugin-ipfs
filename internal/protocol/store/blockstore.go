@@ -3,7 +3,9 @@ package store
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"time"
 
 	blocks "github.com/ipfs/go-block-format"
@@ -23,6 +25,12 @@ import (
 	"go.lumeweb.com/portal/service"
 	"go.uber.org/zap"
 )
+
+// ErrBlockUserRequired is returned when a block write reaches the blockstore
+// without an uploading user identity. Every stored block must be attributed to
+// a user so it lands in that user's shared space; anonymous writes are rejected
+// before any storage call is made.
+var ErrBlockUserRequired = errors.New("block storage requires an uploading user identity")
 
 type (
 	// A BlockStore is a blockstore backed by a renterd node.
@@ -248,7 +256,12 @@ func (bs *BlockStore) GetSize(ctx context.Context, c cid.Cid) (int, error) {
 	return int(size), nil
 }
 
-// Put puts a given block to the underlying datastore
+// Put stores a block in the uploading user's shared space, then queues its
+// metadata for batching. Identity must be present in the context; writes
+// without one are rejected before any storage call (ErrBlockUserRequired).
+// One UploadObject call carries UserID + ReaderFactory through the facade,
+// which owns cache-hit short-circuiting and space routing; metadata always
+// decodes the uploaded bytes. Import failures warn, other errors abort.
 func (bs *BlockStore) Put(ctx context.Context, b blocks.Block) error {
 	ctx, span := core.TraceMethod(ctx, "BlockStore.Put",
 		core.WithAttributes(attribute.String("cid", b.Cid().String())))
@@ -257,29 +270,52 @@ func (bs *BlockStore) Put(ctx context.Context, b blocks.Block) error {
 	key := cidKey(b.Cid())
 	log := bs.log.Named("Put").With(zap.Stringer("cid", b.Cid()), zap.String("key", key), zap.Int("size", len(b.RawData())))
 
+	// Virtual reads are ephemeral by design; nothing is persisted locally.
 	if pc.IsVirtualReadEnabled(ctx) {
 		log.Debug("virtual read enabled, skipping actual storage")
 		return nil
 	}
 
+	userID, ok := pc.GetUploadUser(ctx)
+	if !ok || userID == 0 {
+		return fmt.Errorf("%w: block %s", ErrBlockUserRequired, b.Cid())
+	}
+
 	start := time.Now()
 
 	size := uint64(len(b.RawData()))
+	data := b.RawData()
 
-	// Upload to storage
+	// Single storage call: the facade routes cache hits, imports of already-stored
+	// objects into the user's space, and fresh space uploads. ReaderFactory serves
+	// range reads from the same in-memory bytes for the packed-upload path.
 	_, err := bs.storage.UploadObject(ctx, service.NewStorageUploadRequest(
 		core.StorageUploadWithProtocol(bs.proto),
-		core.StorageUploadWithData(bytes.NewReader(b.RawData())),
+		core.StorageUploadWithData(bytes.NewReader(data)),
 		core.StorageUploadWithSize(size),
 		core.StorageUploadWithProof(internal.NewIPFSHash(b.Cid())),
+		core.StorageUploadWithMultipartUploadParams(&core.MultipartUploadParams{
+			UserID:        userID,
+			ReaderFactory: memoryRangeReaderFactory(data),
+		}),
 	))
 
 	if err != nil {
-		return fmt.Errorf("failed to store block %q: %w", b.Cid(), err)
+		if core.IsRenterErrorType(err, core.ErrKeyRenterObjectNotImportable) {
+			// The stored object has no sealed record to import into the user's
+			// space. Degrade at this single boundary: log and continue so metadata
+			// still describes the content; all other storage errors abort.
+			log.Warn("stored object not importable into user space; continuing with block metadata",
+				zap.Uint("userID", userID),
+				zap.Error(err))
+		} else {
+			return fmt.Errorf("failed to store block %q: %w", b.Cid(), err)
+		}
+	} else {
+		log.Debug("object uploaded", zap.Duration("elapsed", time.Since(start)))
 	}
 
-	log.Debug("object uploaded", zap.Duration("elapsed", time.Since(start)))
-
+	// Decode links/metadata from the SAME in-memory bytes that were uploaded.
 	node, err := encoding.DecodeBlock(ctx, b)
 	if err != nil {
 		return fmt.Errorf("failed to decode block %q: %w", b.Cid(), err)
@@ -291,8 +327,10 @@ func (bs *BlockStore) Put(ctx context.Context, b blocks.Block) error {
 		Node: node,
 	}
 
-	for _, link := range blockLinks(ctx, b) {
-		meta.Links = append(meta.Links, link.Cid)
+	if node != nil {
+		for _, link := range node.Links() {
+			meta.Links = append(meta.Links, link.Cid)
+		}
 	}
 
 	if err = bs.batcher.Add(ctx, meta); err != nil {
@@ -302,6 +340,19 @@ func (bs *BlockStore) Put(ctx context.Context, b blocks.Block) error {
 
 	log.Debug("put block", zap.Duration("duration", time.Since(start)))
 	return nil
+}
+
+// memoryRangeReaderFactory returns a core.ReaderFactory that serves byte ranges
+// [start, end) from an immutable in-memory buffer. Each call yields an independent
+// reader so the storage facade can read the block repeatedly (metadata sniffing,
+// packed-upload streaming).
+func memoryRangeReaderFactory(data []byte) core.ReaderFactory {
+	return func(start, end uint) (io.ReadCloser, error) {
+		if start > uint(len(data)) || end > uint(len(data)) || start > end {
+			return nil, fmt.Errorf("invalid byte range [%d, %d) for %d-byte block", start, end, len(data))
+		}
+		return io.NopCloser(bytes.NewReader(data[start:end])), nil
+	}
 }
 
 // PutMany puts a slice of blocks at the same time using batching
@@ -421,6 +472,9 @@ func blockLinks(ctx context.Context, b blocks.Block) []*format.Link {
 
 	pn, err := encoding.DecodeBlock(ctx, b)
 	if err != nil {
+		return nil
+	}
+	if pn == nil {
 		return nil
 	}
 	return pn.Links()

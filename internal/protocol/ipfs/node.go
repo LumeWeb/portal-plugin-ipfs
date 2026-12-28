@@ -788,7 +788,11 @@ func NewNode(ctx core.Context, cfg *config.ProtocolConfig, rs pluginCore.Reprovi
 
 	readyExchange := &ReadyAwareExchange{Interface: _bitswap, readyChecker: readyChecker}
 
-	blockServ := blockservice.New(bs, readyExchange)
+	// WriteThrough disables boxo's cache-check gate so every AddBlock reaches the
+	// blockstore — a stale positive cache entry must not suppress re-storing a
+	// block whose metadata was cleared after an upload reclaim; dedup is owned
+	// by the storage facade and metadata.
+	blockServ := blockservice.New(bs, readyExchange, blockservice.WriteThrough(true))
 	dagService := merkledag.NewDAGService(blockServ)
 
 	for _, p := range cfg.Peers {
