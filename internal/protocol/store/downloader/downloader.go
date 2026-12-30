@@ -175,17 +175,36 @@ func (bd *BlockDownloaderDefault) downloadBlockData(ctx context.Context, c cid.C
 		return nil, fmt.Errorf("failed to read block: %w", err)
 	}
 
-	// Registry-driven verification: the same supported-hash
-	// registry as ingest, so BLAKE2b/SHA3 CIDs verify end-to-end instead of being
-	// rejected; unregistered algorithms fail closed.
+	// Verification mirrors ingest's hash registry; unregistered algorithms fail
+	// closed. A mismatch means the stored artifact diverged from its CID: mark
+	// the block degraded (not-ready → BlockExists not-found → serving refused)
+	// and return DegradedBlockError. Unverified bytes are never returned, cached
+	// or billed as a download.
 	if err := store.VerifyCidData(c, blockBuf.Bytes()); err != nil {
-		return nil, err
+		bd.markDegraded(c, err)
+		return nil, &store.DegradedBlockError{Cid: c, Err: err}
 	}
 
 	// Note: Download emission is handled by BlockStore.Get which has access to
 	// upload information and can properly attribute downloads to uploads
 
 	return blockBuf.Bytes(), nil
+}
+
+// markDegraded records a serve-path verification failure: the block leaves the
+// verified-only canonical set (Ready=false → BlockExists not-found → serving
+// refused). Marking failures are logged but never mask the verification error —
+// the diverged bytes stay unservable either way.
+func (bd *BlockDownloaderDefault) markDegraded(c cid.Cid, verifyErr error) {
+	log := bd.log.Named("markDegraded").With(zap.Stringer("cid", c))
+	store.DegradedBlocksTotal.Inc()
+
+	if err := bd.store.MarkBlockReady(c, false); err != nil {
+		log.Warn("failed to mark diverged block not-ready",
+			zap.Error(verifyErr), zap.Error(err))
+		return
+	}
+	log.Warn("block marked degraded; serving refused", zap.Error(verifyErr))
 }
 
 func (bd *BlockDownloaderDefault) queueRelated(ctx context.Context, c cid.Cid) {

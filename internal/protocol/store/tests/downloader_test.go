@@ -327,15 +327,21 @@ func TestBlockDownloader_HashMismatch(t *testing.T) {
 		// Mock the BlockExists call
 		mockStore.EXPECT().BlockExists(mock.Anything, testCid).Return(nil).Once()
 
+		// Verify-on-serve: wrong bytes degrade the block (not-ready → serving
+		// refused) before the error is returned.
+		mockStore.EXPECT().MarkBlockReady(testCid, false).Return(nil).Once()
+
 		// Mock the DownloadObjectWithOptions call to return incorrect data
 		mockStorage.EXPECT().DownloadObjectWithOptions(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 			Return(&mockReadCloser{Reader: strings.NewReader("incorrect data")}, nil).Once()
 
-		// Call Get — wrong bytes for the CID are rejected as invalid
+		// Call Get — wrong bytes for the CID are rejected as invalid, marked
+		// degraded, and never served.
 		block, err := bd.Get(context.Background(), testCid)
 		assert.Error(tb, err)
 		assert.Nil(tb, block)
 		assert.ErrorIs(t, err, store.ErrInvalidBlock)
+		assert.ErrorIs(t, err, store.ErrDegradedBlock)
 	}, ipfsTestConfig)
 }
 
@@ -353,6 +359,10 @@ func runDownloaderVerifyCase(tb coreTesting.TB, ctx coreTesting.TestContext, alg
 	testCid := cid.NewCidV1(cid.Raw, mh)
 
 	mockStore.EXPECT().BlockExists(mock.Anything, testCid).Return(nil).Once()
+	if wantErr {
+		// Verification failure degrades the block before the error is returned.
+		mockStore.EXPECT().MarkBlockReady(testCid, false).Return(nil).Once()
+	}
 	// The downloader's async queue-related path queries siblings/children after
 	// resolution; tolerate either order (matches the happy-path test pattern).
 	mockStore.EXPECT().BlockSiblings(mock.Anything, testCid, 64).Return([]cid.Cid{}, nil).Maybe()

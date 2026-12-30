@@ -21,6 +21,11 @@ import (
 // bytes never pass.
 var ErrInvalidBlock = errors.New("invalid block")
 
+// ErrDegradedBlock is the sentinel for serve-path verification failures: bytes
+// fetched for a CID failed verification, so the block was marked degraded and
+// serving is refused.
+var ErrDegradedBlock = errors.New("degraded block")
+
 // InvalidBlockError reports why a block's bytes do not match its CID. It is
 // collected by the block queue (metric + reporting) and never reaches storage,
 // metadata, pins, or serving.
@@ -42,6 +47,29 @@ func (e *InvalidBlockError) Error() string {
 // Is lets errors.Is match the ErrInvalidBlock sentinel through wrap chains.
 func (e *InvalidBlockError) Is(target error) bool {
 	return target == ErrInvalidBlock
+}
+
+// DegradedBlockError reports a serve-path verification failure and refuses to
+// serve the block. It wraps the underlying verification error, so errors.Is
+// matches both ErrDegradedBlock and ErrInvalidBlock.
+type DegradedBlockError struct {
+	Cid cid.Cid
+	Err error // underlying verification failure (typically *InvalidBlockError)
+}
+
+func (e *DegradedBlockError) Error() string {
+	return fmt.Sprintf("block %s degraded: %v", e.Cid, e.Err)
+}
+
+// Is lets errors.Is match the ErrDegradedBlock sentinel.
+func (e *DegradedBlockError) Is(target error) bool {
+	return target == ErrDegradedBlock
+}
+
+// Unwrap exposes the underlying verification error so errors.Is/As reach
+// InvalidBlockError and its fields through the wrap chain.
+func (e *DegradedBlockError) Unwrap() error {
+	return e.Err
 }
 
 // VerifyCidData verifies data against CID c using the plugin's registered hash
