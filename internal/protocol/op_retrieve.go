@@ -11,13 +11,13 @@ import (
 	pluginCore "go.lumeweb.com/portal-plugin-ipfs/core"
 	"go.lumeweb.com/portal-plugin-ipfs/internal"
 	pluginConfig "go.lumeweb.com/portal-plugin-ipfs/internal/config"
+	pc "go.lumeweb.com/portal-plugin-ipfs/internal/protocol/context"
 	"go.lumeweb.com/portal-plugin-ipfs/internal/protocol/dag"
 	"go.lumeweb.com/portal-plugin-ipfs/internal/protocol/store"
-	pc "go.lumeweb.com/portal-plugin-ipfs/internal/protocol/context"
 	"go.lumeweb.com/portal-plugin-ipfs/internal/quota"
+	quotaCore "go.lumeweb.com/portal-plugin-quota/core"
 	"go.lumeweb.com/portal/core"
 	"go.lumeweb.com/portal/db/models"
-	quotaCore "go.lumeweb.com/portal-plugin-quota/core"
 	"go.uber.org/zap"
 )
 
@@ -65,7 +65,7 @@ func (h *RetrieveOperationHandler) Execute(ctx context.Context, req *models.Requ
 	// ==== VIRTUAL DISCOVERY PHASE ====
 	// Collect DAG CIDs and sizes virtually (no storage, no quota checking)
 	// This provides metadata for quota calculations before committing
-	dagResult, err := collectDAGCids(h.Context(), proto, c, true)
+	dagResult, err := collectDAGCids(h.Context(), proto, c, true, lo.FromPtrOr(req.UserID, 0))
 	if err != nil {
 		return fmt.Errorf("failed to collect DAG CIDs virtually: %w", err)
 	}
@@ -124,11 +124,18 @@ func (h *RetrieveOperationHandler) Execute(ctx context.Context, req *models.Requ
 	h.setProgressOrWarn(tracker, 50)
 
 	// ==== ACTUAL COLLECTION PHASE (ONLY IF RESERVATIONS PASS) ====
+	// Actual storage attributes every fetched block to a user's shared space,
+	// so an uploading user identity is required before any block is stored.
+	userID := lo.FromPtrOr(req.UserID, 0)
+	if userID == 0 {
+		return fmt.Errorf("user ID is required")
+	}
+
 	if len(childCids) > 0 {
 		// Collect and store the actual blocks now that reservations are secured
 		// This performs the real fetch and storage to blockstore
 		// The DAG service automatically stores blocks when not in virtual mode
-		dagResult, err = collectDAGCids(h.Context(), proto, c, false)
+		dagResult, err = collectDAGCids(h.Context(), proto, c, false, userID)
 		if err != nil {
 			h.Logger().Error("Failed to collect and store DAG CIDs", zap.Error(err))
 			cleanupDownloadReservation(checkResults.Download)
@@ -170,7 +177,7 @@ func (h *RetrieveOperationHandler) Execute(ctx context.Context, req *models.Requ
 		// Without it, StoreOperationHandler.MarkBlockReady finds no row and
 		// ConfirmOperationHandler.BlockExists fails with "block not ready",
 		// leaving the workflow stuck in a retry loop.
-		dagResult, err = collectDAGCids(h.Context(), proto, c, false)
+		dagResult, err = collectDAGCids(h.Context(), proto, c, false, userID)
 		if err != nil {
 			h.Logger().Error("Failed to collect and store DAG CIDs", zap.Error(err))
 			cleanupDownloadReservation(checkResults.Download)
@@ -214,13 +221,18 @@ func (h *RetrieveOperationHandler) Execute(ctx context.Context, req *models.Requ
 		// Set client IP in context for quota tracking
 		ctx = pc.ClientIPOption(ctx, req.SourceIP)
 
-		// Fetch and prepare all child blocks metadata before processing
-		// Blocks are already in blockstore from actual collection phase
+		// Fetch and prepare all child blocks metadata before processing.
+		// Blocks missing from local storage are fetched and stored here, so every
+		// write carries the pinning user's identity.
 		var validChildCids []cid.Cid
 		getCtx, cancel := context.WithTimeout(ctx, protoCfg.BlockStore.Timeout)
 
 		// Skip quota check for internal retrieve operations
 		getCtx = pc.SkipQuotaCheckOption(getCtx, true)
+
+		// Carry the pinning user's identity so fetched blocks are stored into that
+		// user's shared space when the DAG service writes them back.
+		getCtx = pc.UploadUserOption(getCtx, *req.UserID)
 
 		for _, childCid := range childCids {
 			if _, ok := reservations[childCid]; !ok {
@@ -233,6 +245,19 @@ func (h *RetrieveOperationHandler) Execute(ctx context.Context, req *models.Requ
 			}
 		}
 		cancel()
+
+		// fetchAndPrepareChildBlock stores freshly fetched blocks via BlockStore.Put,
+		// whose metadata is buffered in the batcher. ProcessUpload reads sizes from
+		// committed rows, so flush before any DB lookups (same rationale as the
+		// post-collection flush above).
+		if flusher := proto.GetBlockstoreFlusher(); flusher != nil {
+			if err := flusher.Flush(ctx); err != nil {
+				h.Logger().Error("Failed to flush fetched block metadata", zap.Error(err))
+				quota.ReleaseBlockReservationsMap(reservations)
+				cleanupDownloadReservation(checkResults.Download)
+				return fmt.Errorf("failed to flush fetched block metadata: %w", err)
+			}
+		}
 
 		err = uploadSvc.ProcessUpload(ctx, validChildCids, *req.UserID, reservations)
 		if err != nil {
@@ -329,19 +354,22 @@ func isRecoverableNodeError(err error) bool {
 
 // DAGCollectResult holds the results of a DAG collection operation
 type DAGCollectResult struct {
-	Cids          []cid.Cid           // All CIDs in the DAG (normalized)
-	TotalSize     uint64              // Total size of all blocks in bytes
-	CIDSizes      map[cid.Cid]uint64  // Size of each individual block
+	Cids      []cid.Cid          // All CIDs in the DAG (normalized)
+	TotalSize uint64             // Total size of all blocks in bytes
+	CIDSizes  map[cid.Cid]uint64 // Size of each individual block
 }
 
 // collectDAGCids walks the DAG to collect all CIDs and their sizes
 // If virtualOnly is true, performs a virtual read (no quota checking, no storage)
-// If virtualOnly is false, fetches and stores blocks automatically via DAG service
+// If virtualOnly is false, fetches and stores blocks automatically via DAG service.
+// userID attributes stored blocks to a user's shared space; it is only used in
+// the actual collection phase (virtual reads store nothing).
 func collectDAGCids(
 	ctx core.Context,
 	ipfs ProtoNode,
 	c cid.Cid,
 	virtualOnly bool,
+	userID uint,
 ) (*DAGCollectResult, error) {
 	// Set virtual mode based on parameter
 	var getCtx context.Context
@@ -349,7 +377,13 @@ func collectDAGCids(
 	if virtualOnly {
 		getCtx = pc.VirtualReadOption(ctx, true)
 	}
-	
+
+	// Carry the pinning user's identity so fetched blocks are stored into that
+	// user's shared space when the DAG service writes them back.
+	if userID > 0 {
+		getCtx = pc.UploadUserOption(getCtx, userID)
+	}
+
 	// Skip quota check for internal retrieve operations
 	getCtx = pc.SkipQuotaCheckOption(getCtx, true)
 	var cancel context.CancelFunc
@@ -371,9 +405,9 @@ func collectDAGCids(
 		blockSize := uint64(len(node.RawData()))
 		cidSizes[cid] = blockSize
 		totalSize += blockSize
-		
+
 		cids = append(cids, cid)
-		
+
 		return nil
 	}, opts)
 

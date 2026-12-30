@@ -12,6 +12,7 @@ import (
 	"go.lumeweb.com/portal-plugin-ipfs/internal/protocol"
 	"go.lumeweb.com/portal-plugin-ipfs/internal/protocol/store"
 	"go.lumeweb.com/portal/core"
+	pevent "go.lumeweb.com/portal/event"
 
 	blocks "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
@@ -21,6 +22,7 @@ import (
 	pluginDb "go.lumeweb.com/portal-plugin-ipfs/internal/db"
 	"go.lumeweb.com/portal-plugin-ipfs/internal/protocol/encoding"
 	coreTesting "go.lumeweb.com/portal/core/testing"
+	coremodels "go.lumeweb.com/portal/db/models"
 	"gorm.io/gorm"
 )
 
@@ -884,5 +886,53 @@ func TestMetadataStore_BatchPin_OrphanAdoption(t *testing.T) {
 		var adoptedLink pluginDb.IPFSLinkedBlock
 		err = ctx.DB().Where("child_id = ? AND parent_id = ?", childDb.ID, parentDb.ID).First(&adoptedLink).Error
 		require.NoError(tb, err, "orphan should be adopted by the new parent")
+	}, ipfsTestConfig)
+}
+
+func TestMetadataStore_HandleUploadReclaimed(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		// Arrange
+		metadataStore := store.NewMetadataStore(ctx, core.GetProtocol(internal.ProtocolName).(protocol.ProtoNode))
+		testData := "test data"
+		pinnedBlock := createPinnedBlock(tb, ctx, testData)
+		c := pinnedBlock.Cid
+
+		require.NoError(tb, metadataStore.Pin(context.Background(), pinnedBlock))
+
+		// Seed the upload row portal soft-deletes at reclaim time; the handler
+		// reads it unscoped to reconstruct the CID.
+		upload := &coremodels.Upload{
+			UserID:   1,
+			Protocol: internal.ProtocolName,
+			Hash:     c.Hash(),
+			CIDType:  uint64(c.Type()),
+			MimeType: "application/octet-stream",
+			Size:     pinnedBlock.Size,
+		}
+		require.NoError(tb, ctx.DB().Create(upload).Error)
+
+		err := metadataStore.BlockExists(context.Background(), c)
+		require.NoError(tb, err)
+
+		// Act — a foreign-protocol reclaim event is a no-op
+		err = metadataStore.HandleUploadReclaimed(context.Background(),
+			pevent.NewUploadReclaimedEvent(context.Background(), upload.ID, "external", c.Hash()))
+		require.NoError(tb, err)
+		err = metadataStore.BlockExists(context.Background(), c)
+		require.NoError(tb, err, "block metadata must survive a foreign-protocol reclaim")
+
+		// Act — an ipfs-protocol reclaim clears the block metadata so a later
+		// re-pin can store the CID again (dedup gate cannot suppress it).
+		err = metadataStore.HandleUploadReclaimed(context.Background(),
+			pevent.NewUploadReclaimedEvent(context.Background(), upload.ID, internal.ProtocolName, c.Hash()))
+		require.NoError(tb, err)
+		err = metadataStore.BlockExists(context.Background(), c)
+		assert.Error(tb, err)
+		assert.True(tb, errors.Is(err, format.ErrNotFound{}))
+
+		// Act — an unknown upload row is a no-op, not an error
+		err = metadataStore.HandleUploadReclaimed(context.Background(),
+			pevent.NewUploadReclaimedEvent(context.Background(), upload.ID+1000, internal.ProtocolName, c.Hash()))
+		require.NoError(tb, err)
 	}, ipfsTestConfig)
 }

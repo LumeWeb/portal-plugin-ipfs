@@ -13,12 +13,15 @@ import (
 	"github.com/samber/lo"
 	"go.lumeweb.com/ipfs-content/dagnode"
 	pluginCore "go.lumeweb.com/portal-plugin-ipfs/core"
+	"go.lumeweb.com/portal-plugin-ipfs/internal"
 	pluginDb "go.lumeweb.com/portal-plugin-ipfs/internal/db"
 	pc "go.lumeweb.com/portal-plugin-ipfs/internal/protocol/context"
 	"go.lumeweb.com/portal-plugin-ipfs/internal/protocol/encoding"
 	"go.lumeweb.com/portal-plugin-ipfs/internal/protocol/ipfs"
 	"go.lumeweb.com/portal/core"
 	"go.lumeweb.com/portal/db"
+	"go.lumeweb.com/portal/db/models"
+	pevent "go.lumeweb.com/portal/event"
 	"go.uber.org/zap"
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
@@ -26,6 +29,10 @@ import (
 )
 
 var _ pluginCore.MetadataStore = (*MetadataStoreDefault)(nil)
+
+// reclaimMetadataClearTimeout bounds the metadata-clear work triggered by a
+// portal reclaim event so a stalled query cannot hang the reclaim cron worker.
+const reclaimMetadataClearTimeout = time.Minute
 
 type (
 	MetadataStoreDefault struct {
@@ -375,6 +382,54 @@ func (s *MetadataStoreDefault) resolveNameFromParentWithBlock(ctx context.Contex
 		zap.Stringer("parent_cid", parentCid))
 
 	return "", fmt.Errorf("name not found in parent links")
+}
+
+// HandleUploadReclaimed clears this protocol's block metadata when portal
+// reclaims an upload (its last pin was released and the upload row soft-deleted).
+// Without this, the already-pinned dedup gate would suppress re-storing the same
+// CID on a later pin: the block row survives reclaim while the backing artifact
+// is gone, so fetch-back fails with "object not found". Clearing the metadata
+// lets a subsequent re-pin store the block again.
+func (s *MetadataStoreDefault) HandleUploadReclaimed(ctx context.Context, e *pevent.UploadReclaimedEvent) error {
+	ctx, span := core.TraceMethod(ctx, "MetadataStoreDefault.HandleUploadReclaimed")
+	defer span.End()
+
+	if e.Protocol != internal.ProtocolName {
+		return nil
+	}
+
+	// Bound the lookup and the metadata-clear transaction so a stalled query
+	// cannot hang the reclaim cron worker; the event context has no deadline.
+	ctx, cancel := context.WithTimeout(ctx, reclaimMetadataClearTimeout)
+	defer cancel()
+
+	// The upload row is soft-deleted at reclaim time; read it unscoped to recover
+	// the CID type needed to reconstruct the block's CID.
+	var upload models.Upload
+	if err := s.db.WithContext(ctx).Unscoped().Select("id", "hash", "cid_type").
+		Where("id = ?", e.UploadID).First(&upload).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			// Row already purged; nothing to clear.
+			return nil
+		}
+		return fmt.Errorf("failed to look up reclaimed upload %d: %w", e.UploadID, err)
+	}
+
+	c, err := internal.CIDFromHash(upload.Hash, upload.CIDType)
+	if err != nil {
+		s.logger.Warn("reclaimed upload has an invalid multihash; skipping metadata clear",
+			zap.Uint("uploadID", e.UploadID), zap.Error(err))
+		return nil
+	}
+	c = encoding.NormalizeCid(c)
+
+	if err := s.Unpin(ctx, c); err != nil {
+		return fmt.Errorf("failed to clear metadata for reclaimed block %s: %w", c, err)
+	}
+
+	s.logger.Info("cleared block metadata for reclaimed upload",
+		zap.Uint("uploadID", e.UploadID), zap.Stringer("cid", c))
+	return nil
 }
 
 func (s *MetadataStoreDefault) Unpin(ctx context.Context, c cid.Cid) error {
@@ -750,11 +805,11 @@ func (s *MetadataStoreDefault) ResolveDAG(ctx context.Context, rootCID cid.Cid) 
 	`
 
 	type dagRow struct {
-		ID       uint64
-		CID      []byte
-		Size     uint64
-		ChildCID []byte // nil for leaf blocks (no children)
-		LinkIndex *int  // nil for leaf blocks
+		ID        uint64
+		CID       []byte
+		Size      uint64
+		ChildCID  []byte // nil for leaf blocks (no children)
+		LinkIndex *int   // nil for leaf blocks
 	}
 
 	blockByID := make(map[uint64]core.DAGBlockNode)

@@ -10,28 +10,30 @@ import (
 
 	"github.com/ipfs/boxo/blockservice"
 	"github.com/ipfs/boxo/blockstore"
+	"github.com/ipfs/boxo/datastore/dshelp"
 	"github.com/ipfs/boxo/exchange/offline"
 	"github.com/ipfs/boxo/ipld/merkledag"
-	"github.com/ipfs/boxo/datastore/dshelp"
 	"github.com/ipfs/go-cid"
 	"github.com/ipfs/go-datastore"
 	ds "github.com/ipfs/go-datastore"
 	levelds "github.com/ipfs/go-ds-leveldb"
 	ipfsLog "github.com/ipfs/go-log/v2"
+	contentArchive "go.lumeweb.com/ipfs-content/archive"
+	contentUnixFS "go.lumeweb.com/ipfs-content/unixfs"
 	pluginCore "go.lumeweb.com/portal-plugin-ipfs/core"
 	"go.lumeweb.com/portal-plugin-ipfs/internal"
 	pluginConfig "go.lumeweb.com/portal-plugin-ipfs/internal/config"
 	pluginDb "go.lumeweb.com/portal-plugin-ipfs/internal/db"
-	pluginUpload "go.lumeweb.com/portal-plugin-ipfs/internal/upload"
+	pc "go.lumeweb.com/portal-plugin-ipfs/internal/protocol/context"
 	"go.lumeweb.com/portal-plugin-ipfs/internal/protocol/ipfs"
 	"go.lumeweb.com/portal-plugin-ipfs/internal/protocol/store"
 	"go.lumeweb.com/portal-plugin-ipfs/internal/protocol/store/downloader"
+	pluginUpload "go.lumeweb.com/portal-plugin-ipfs/internal/upload"
 	"go.lumeweb.com/portal/config"
 	"go.lumeweb.com/portal/core"
 	"go.lumeweb.com/portal/db/models/data_models"
+	pevent "go.lumeweb.com/portal/event"
 	"go.lumeweb.com/portal/service"
-	contentArchive "go.lumeweb.com/ipfs-content/archive"
-	contentUnixFS "go.lumeweb.com/ipfs-content/unixfs"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
 )
@@ -362,6 +364,12 @@ func NewProtocol() (core.Protocol, []core.ContextBuilderOption, error) {
 			ms := store.NewMetadataStore(ctx, proto)
 			proto.metadataStore = ms
 
+			// Reclaim-aware dedup: when portal reclaims an upload (last pin released,
+			// row soft-deleted, backing artifact reclaimed), clear this protocol's
+			// block metadata so a later re-pin can store the CID again instead of
+			// being suppressed by the already-pinned dedup gate.
+			pevent.OnUploadReclaimed(ctx, ms.HandleUploadReclaimed)
+
 			bd, err := downloader.NewBlockDownloader(ctx, ms, cfg.BlockStore.MaxConcurrentFetches)
 			if err != nil {
 				return fmt.Errorf("failed to create block downloader: %w", err)
@@ -376,7 +384,12 @@ func NewProtocol() (core.Protocol, []core.ContextBuilderOption, error) {
 			}
 
 			cacheBsOpts := blockstore.DefaultCacheOpts()
-			cacheBsOpts.HasTwoQueueCacheSize = cfg.BlockStore.CacheSize
+			// Two-queue cache is disabled: boxo's tqcache silently skips the
+			// underlying store for CIDs already in memory, which would suppress
+			// re-storing a block whose metadata was cleared after an upload reclaim.
+			// The bloom layer stays for conclusive-negative Has acceleration; stale
+			// positive entries are harmless (inconclusive → fall through).
+			cacheBsOpts.HasTwoQueueCacheSize = 0
 
 			virtualBS, err := store.NewVirtualBlockStore(ctx, directBS, cacheBsOpts, directBS)
 			if err != nil {
@@ -474,7 +487,9 @@ func createArchiveProcessorForTUS(uploadFile io.ReadCloser, format contentArchiv
 	bs := NewStreamingBlockstoreWithDefaults(logger, bstore, doneTracker, DEFAULT_BLOCK_QUEUE_SIZE)
 
 	archiveDagService := merkledag.NewDAGService(
-		blockservice.New(bs, offline.Exchange(bs)),
+		// WriteThrough: writes bypass boxo's cache-check gate so packaging writes
+		// always reach the blockstore; dedup is owned by the storage facade.
+		blockservice.New(bs, offline.Exchange(bs), blockservice.WriteThrough(true)),
 	)
 
 	seekableUpload := pluginUpload.NewUniversalReader(uploadFile)
@@ -510,10 +525,20 @@ func createArchiveProcessorForTUS(uploadFile io.ReadCloser, format contentArchiv
 	return NewArchiveBlockProcessor(proto.Context(), bs, extractor, streamProcessor, logger, doneTracker)
 }
 
-func createFileProcessorForTUS(uploadFile io.ReadCloser, proto ProtoNode, logger *core.Logger) (BlockProcessor, error) {
+// createFileProcessorForTUS creates a single-file processor. ctx carries the
+// uploading user's identity so packaging writes (UnixFS generator, DAG service
+// adds against the node blockstore) are attributed to the user's space.
+func createFileProcessorForTUS(ctx context.Context, uploadFile io.ReadCloser, proto ProtoNode, logger *core.Logger) (BlockProcessor, error) {
 	doneTracker := NewDoneTracker()
 	bstore := proto.GetNode().GetBlockstore()
 	dagService := proto.GetNode().DagService()
+
+	// The UnixFS generator's DAG builder writes nodes with context.TODO(); wrap
+	// the service so every packaged-block write carries the uploading user's
+	// identity into block storage.
+	if userID, ok := pc.GetUploadUser(ctx); ok && userID > 0 {
+		dagService = newIdentityDagService(dagService, userID)
+	}
 
 	// Create streaming blockstore with defaults
 	bs := NewStreamingBlockstoreWithDefaults(logger, bstore, doneTracker, DEFAULT_BLOCK_QUEUE_SIZE)
@@ -527,5 +552,5 @@ func createFileProcessorForTUS(uploadFile io.ReadCloser, proto ProtoNode, logger
 	// Create file block processor (not archive processor)
 	// The upload reader from TUS is already seekable (TUSUploadReader implements io.ReadSeekCloser),
 	// so use NewSeekableReader which detects that and avoids buffering the entire file.
-	return NewFileBlockProcessorWithDefaults(proto.Context(), bs, pluginUpload.NewSeekableReader(uploadFile), dagService, nodeGenerator, logger, doneTracker)
+	return NewFileBlockProcessorWithDefaults(ctx, bs, pluginUpload.NewSeekableReader(uploadFile), dagService, nodeGenerator, logger, doneTracker)
 }

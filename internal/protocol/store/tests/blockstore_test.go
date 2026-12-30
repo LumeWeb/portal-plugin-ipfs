@@ -3,6 +3,7 @@ package tests
 import (
 	"context"
 	"errors"
+	"io"
 	"testing"
 	"time"
 
@@ -362,7 +363,7 @@ func TestBlockStore_Put(t *testing.T) {
 		mockMetadata.EXPECT().BatchPin(mock.Anything, mock.Anything).Return(nil).Once()
 
 		// Act
-		err = bs.Put(context.Background(), testBlock)
+		err = bs.Put(pc.UploadUserOption(context.Background(), 1), testBlock)
 		require.NoError(tb, err)
 
 		// Flush to ensure the batched metadata is written
@@ -393,7 +394,7 @@ func TestBlockStore_Put_UploadError(t *testing.T) {
 		mockStorage.EXPECT().UploadObject(mock.Anything, mock.Anything).Return(nil, expectedError).Once()
 
 		// Act
-		err = bs.Put(context.Background(), testBlock)
+		err = bs.Put(pc.UploadUserOption(context.Background(), 1), testBlock)
 
 		// Assert — upload error is returned immediately from Put
 		require.Error(tb, err)
@@ -424,7 +425,7 @@ func TestBlockStore_Put_PinError(t *testing.T) {
 		mockMetadata.EXPECT().BatchPin(mock.Anything, mock.Anything).Return(expectedError).Once()
 
 		// Act — Put succeeds (metadata is buffered), Flush surfaces the error
-		err = bs.Put(context.Background(), testBlock)
+		err = bs.Put(pc.UploadUserOption(context.Background(), 1), testBlock)
 		require.NoError(tb, err)
 
 		err = bs.Flush(context.Background())
@@ -432,6 +433,122 @@ func TestBlockStore_Put_PinError(t *testing.T) {
 		// Assert
 		require.Error(tb, err)
 		assert.Contains(t, err.Error(), expectedError.Error())
+	}, ipfsTestConfig)
+}
+
+func TestBlockStore_Put_MissingIdentity(t *testing.T) {
+	coreTesting.RunTestCase(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		// Arrange
+		mockDownloader := localMocks.NewMockBlockDownloader(t)
+		mockMetadata := localMocks.NewMockMetadataStore(t)
+
+		bs, err := store.NewBlockStore(ctx, mockDownloader, mockMetadata, nil)
+		require.NoError(tb, err)
+
+		testData := "test data"
+		testCid := generateCid(t, testData)
+		testBlock, err := blocks.NewBlockWithCid([]byte(testData), testCid)
+		require.NoError(t, err)
+
+		// No storage or metadata work may happen without an uploading user identity.
+		// No UploadObject/BatchPin expectations are registered: any call would fail
+		// the test as unexpected.
+
+		// Act
+		err = bs.Put(context.Background(), testBlock)
+
+		// Assert — typed error, zero storage calls
+		require.Error(tb, err)
+		assert.True(tb, errors.Is(err, store.ErrBlockUserRequired))
+	}, ipfsTestConfig)
+}
+
+func TestBlockStore_Put_MultipartUploadParams(t *testing.T) {
+	coreTesting.RunTestCase(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		// Arrange
+		mockDownloader := localMocks.NewMockBlockDownloader(t)
+		mockMetadata := localMocks.NewMockMetadataStore(t)
+		mockStorage := core.GetService[*coreTesting.MockStorageService](ctx, core.STORAGE_SERVICE)
+
+		bs, err := store.NewBlockStore(ctx, mockDownloader, mockMetadata, nil)
+		require.NoError(tb, err)
+
+		testData := "test data"
+		testCid := generateCid(t, testData)
+		testBlock, err := blocks.NewBlockWithCid([]byte(testData), testCid)
+		require.NoError(t, err)
+
+		const userID = uint(42)
+
+		var captured core.StorageUploadRequest
+		mockStorage.EXPECT().UploadObject(mock.Anything, mock.Anything).
+			Run(func(_ context.Context, req core.StorageUploadRequest) { captured = req }).
+			Return(nil, nil).Once()
+		mockMetadata.EXPECT().BatchPin(mock.Anything, mock.Anything).Return(nil).Once()
+
+		// Act — exactly one UploadObject call carrying the user's identity
+		err = bs.Put(pc.UploadUserOption(context.Background(), userID), testBlock)
+		require.NoError(tb, err)
+		require.NoError(tb, bs.Flush(context.Background()))
+
+		// Assert — multipart params attribute the upload to the user and serve
+		// range reads from the same in-memory block bytes.
+		require.NotNil(tb, captured)
+		mu := captured.MuParams()
+		require.NotNil(tb, mu, "expected multipart upload params")
+		assert.Equal(tb, userID, mu.UserID)
+		require.NotNil(tb, mu.ReaderFactory)
+
+		rc, err := mu.ReaderFactory(0, uint(len(testData)))
+		require.NoError(tb, err)
+		got, err := io.ReadAll(rc)
+		require.NoError(tb, err)
+		require.NoError(tb, rc.Close())
+		assert.Equal(tb, []byte(testData), got)
+
+		// A subset range serves exactly those bytes.
+		rc2, err := mu.ReaderFactory(1, 3)
+		require.NoError(tb, err)
+		got2, err := io.ReadAll(rc2)
+		require.NoError(tb, err)
+		require.NoError(tb, rc2.Close())
+		assert.Equal(tb, []byte("es"), got2)
+
+		// Invalid ranges are rejected.
+		_, err = mu.ReaderFactory(5, 4)
+		require.Error(tb, err)
+		_, err = mu.ReaderFactory(uint(len(testData)+1), uint(len(testData)+2))
+		require.Error(tb, err)
+	}, ipfsTestConfig)
+}
+
+func TestBlockStore_Put_ImportNotAvailableDegrades(t *testing.T) {
+	coreTesting.RunTestCase(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		// Arrange
+		mockDownloader := localMocks.NewMockBlockDownloader(t)
+		mockMetadata := localMocks.NewMockMetadataStore(t)
+		mockStorage := core.GetService[*coreTesting.MockStorageService](ctx, core.STORAGE_SERVICE)
+
+		bs, err := store.NewBlockStore(ctx, mockDownloader, mockMetadata, nil)
+		require.NoError(tb, err)
+
+		testData := "test data"
+		testCid := generateCid(t, testData)
+		testBlock, err := blocks.NewBlockWithCid([]byte(testData), testCid)
+		require.NoError(t, err)
+
+		// The facade reports the stored object has no sealed record to import.
+		mockStorage.EXPECT().UploadObject(mock.Anything, mock.Anything).
+			Return(nil, core.NewRenterError(core.ErrKeyRenterObjectNotImportable, errors.New("no sealed record"))).Once()
+		mockMetadata.EXPECT().BatchPin(mock.Anything, mock.Anything).Return(nil).Once()
+
+		// Act — degrade to warn-and-continue at the single boundary
+		err = bs.Put(pc.UploadUserOption(context.Background(), 1), testBlock)
+		require.NoError(tb, err)
+
+		// Assert — metadata is still queued and flushed
+		err = bs.Flush(context.Background())
+		require.NoError(tb, err)
 	}, ipfsTestConfig)
 }
 
@@ -516,7 +633,7 @@ func TestBlockStore_PutMany(t *testing.T) {
 		mockMetadata.EXPECT().BatchPin(mock.Anything, mock.Anything).Return(nil).Once()
 
 		// Act
-		err = bs.PutMany(context.Background(), _blocks)
+		err = bs.PutMany(pc.UploadUserOption(context.Background(), 1), _blocks)
 		require.NoError(tb, err)
 
 		// Flush to ensure the batched metadata is written
@@ -552,7 +669,7 @@ func TestBlockStore_PutMany_PutError(t *testing.T) {
 		mockStorage.EXPECT().UploadObject(mock.Anything, mock.Anything).Return(nil, expectedError).Once()
 
 		// Act
-		err = bs.PutMany(context.Background(), _blocks)
+		err = bs.PutMany(pc.UploadUserOption(context.Background(), 1), _blocks)
 
 		// Assert
 		require.Error(tb, err)
@@ -806,7 +923,7 @@ func TestBlockStore_VirtualReadDisabled(t *testing.T) {
 		require.NoError(tb, err)
 
 		// Disable virtual read (default)
-		normalCtx := context.Background()
+		normalCtx := pc.UploadUserOption(context.Background(), 1)
 
 		// Test Get
 		mockMetadata.EXPECT().Size(mock.Anything, testCid).Return(uint64(len(testData)), nil).Once()

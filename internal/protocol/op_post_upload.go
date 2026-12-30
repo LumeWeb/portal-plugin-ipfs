@@ -86,6 +86,10 @@ func (h *PostUploadOperationHandler) Execute(ctx context.Context, req *models.Re
 		return fmt.Errorf("user ID is required")
 	}
 
+	// Carry the uploading user's identity through block storage so every block
+	// write is attributed to this user's shared space.
+	ctx = pc.UploadUserOption(ctx, userID)
+
 	// Get actual DAG block size from CAR file using ipfs-content ReadCAR API
 	// This gives us the raw block data size, which is accurate for all upload types:
 	// - CAR files: actual DAG block size (not CAR file size with headers)
@@ -271,7 +275,9 @@ func (h *PostUploadOperationHandler) createProcessor(uploadFile io.ReadCloser, f
 	bstore := h.Protocol().(ProtoNode).GetNode().GetBlockstore()
 	bs := NewStreamingBlockstoreWithDefaults(logger, bstore, doneTracker, DEFAULT_BLOCK_QUEUE_SIZE)
 	dagService := merkledag.NewDAGService(
-		blockservice.New(bs, offline.Exchange(bs)),
+		// WriteThrough: writes bypass boxo's cache-check gate so packaging writes
+		// always reach the blockstore; dedup is owned by the storage facade.
+		blockservice.New(bs, offline.Exchange(bs), blockservice.WriteThrough(true)),
 	)
 
 	if format.IsArchiveFormat() {

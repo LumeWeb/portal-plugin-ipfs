@@ -17,6 +17,10 @@ const (
 	DisableMetaCheck ContextKey = "disableMetaCheck"
 	ClientIPKey      ContextKey = "clientIP"
 	SkipQuotaCheck   ContextKey = "skipQuotaCheck"
+	// UploadUserKey carries the uploading user's identity through block storage.
+	// Every block write must be attributed to a user so it lands in that user's
+	// shared space; block storage rejects writes without it.
+	UploadUserKey ContextKey = "uploadUser"
 )
 
 // VirtualReadOption sets the virtual read option in the context
@@ -34,6 +38,24 @@ func IsVirtualReadEnabled(ctx context.Context) bool {
 
 	value, ok := ctx.Value(VirtualReadKey).(bool)
 	return ok && value
+}
+
+// UploadUserOption sets the uploading user's identity in the context so that
+// downstream block storage can attribute every write to that user.
+func UploadUserOption(ctx context.Context, userID uint) context.Context {
+	ctx, span := core.TraceMethod(ctx, "UploadUserOption")
+	defer span.End()
+
+	return context.WithValue(ctx, UploadUserKey, userID)
+}
+
+// GetUploadUser returns the uploading user's identity carried in the context.
+func GetUploadUser(ctx context.Context) (uint, bool) {
+	ctx, span := core.TraceMethod(ctx, "GetUploadUser")
+	defer span.End()
+
+	userID, ok := ctx.Value(UploadUserKey).(uint)
+	return userID, ok
 }
 
 // DisableMetaCheckOption sets the disable metadata check option in the context
