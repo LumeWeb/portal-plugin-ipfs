@@ -377,4 +377,4 @@ replace github.com/libp2p/go-libp2p => github.com/LumeWeb/go-libp2p v0.0.0-20260
 // Mirror portal's replace: portal codes against the LumeWeb siastorage fork (space APIs).
 // Replaces do not propagate across modules; without this mirror the plugin resolves upstream
 // siastorage and vendored portal packages fail to compile. Plugin source does not import it.
-replace go.sia.tech/siastorage => github.com/LumeWeb/sia-storage-go v0.0.0-20261227102629-191c1fe07e25
+replace go.sia.tech/siastorage => github.com/LumeWeb/sia-storage-go v0.0.0-20261214132139-760a8bad91bd
