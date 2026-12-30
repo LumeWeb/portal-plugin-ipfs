@@ -30,6 +30,10 @@ import (
 
 var _ pluginCore.MetadataStore = (*MetadataStoreDefault)(nil)
 
+// reclaimMetadataClearTimeout bounds the metadata-clear work triggered by a
+// portal reclaim event so a stalled query cannot hang the reclaim cron worker.
+const reclaimMetadataClearTimeout = time.Minute
+
 type (
 	MetadataStoreDefault struct {
 		ctx    core.Context
@@ -394,10 +398,15 @@ func (s *MetadataStoreDefault) HandleUploadReclaimed(ctx context.Context, e *pev
 		return nil
 	}
 
+	// Bound the lookup and the metadata-clear transaction so a stalled query
+	// cannot hang the reclaim cron worker; the event context has no deadline.
+	ctx, cancel := context.WithTimeout(ctx, reclaimMetadataClearTimeout)
+	defer cancel()
+
 	// The upload row is soft-deleted at reclaim time; read it unscoped to recover
 	// the CID type needed to reconstruct the block's CID.
 	var upload models.Upload
-	if err := s.db.Unscoped().Select("id", "hash", "cid_type").
+	if err := s.db.WithContext(ctx).Unscoped().Select("id", "hash", "cid_type").
 		Where("id = ?", e.UploadID).First(&upload).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			// Row already purged; nothing to clear.
