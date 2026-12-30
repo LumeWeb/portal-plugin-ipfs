@@ -272,10 +272,10 @@ func (h *RetrieveOperationHandler) Execute(ctx context.Context, req *models.Requ
 			return err
 		}
 
-		// Best-effort space convergence: register the freshly pinned blocks in
+		// Best-effort space convergence: register the pinned DAG blocks in
 		// the pinning user's shared space. Failures are logged only and never
 		// fail the pin itself.
-		if convErr := ConvergePinnedBlocks(h.Context(), proto, *req.UserID, append([]cid.Cid{c}, validChildCids...)); convErr != nil {
+		if convErr := ConvergePinnedBlocks(h.Context(), proto, *req.UserID, append([]cid.Cid{c}, childCids...)); convErr != nil {
 			h.Logger().Warn("Space convergence failed", zap.Error(convErr))
 		}
 	}

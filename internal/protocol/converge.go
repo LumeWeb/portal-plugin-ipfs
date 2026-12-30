@@ -52,6 +52,7 @@ func ConvergePinnedBlocks(ctx context.Context, proto core.StorageProtocol, userI
 			continue
 		}
 
+		// ImportObject is idempotent, so a racing probe miss simply re-imports without duplicating membership or quota.
 		if err := storageSvc.ImportObject(ctx, userID, proto, hash); err != nil {
 			if core.IsRenterErrorType(err, core.ErrKeyRenterObjectNotImportable) {
 				coreCtx.Logger().Debug("block not importable into space; skipping",
