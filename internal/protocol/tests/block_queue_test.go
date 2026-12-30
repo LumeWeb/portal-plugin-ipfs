@@ -1,6 +1,7 @@
 package tests
 
 import (
+	"context"
 	"io"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"github.com/ipld/go-car/v2"
 	"go.lumeweb.com/portal-plugin-ipfs/internal"
 	"go.lumeweb.com/portal-plugin-ipfs/internal/protocol"
+	pc "go.lumeweb.com/portal-plugin-ipfs/internal/protocol/context"
 	"go.lumeweb.com/portal-plugin-ipfs/internal/testing/fixtures"
 	"go.lumeweb.com/portal/core"
 
@@ -104,8 +106,15 @@ func TestProcessCarIntegration(t *testing.T) {
 				}
 				require.NoError(t, err)
 
+				// Attribute imported blocks to a real user so block storage places them in
+				// that user's space, mirroring how POST and TUS uploads thread the uploading
+				// identity before processing.
+				userSvc := core.GetService[core.UserService](ctx, core.USER_SERVICE)
+				testUser, createErr := userSvc.CreateAccount(context.Background(), "test-car-import@example.com", "testpassword123", false)
+				require.NoError(t, createErr)
+
 				// Call the ProcessBlocks function
-				processedCIDs, _, err := protocol.ProcessBlocks(ctx, ctx.GetContext(), processor, proto.GetBlockstoreFlusher())
+				processedCIDs, _, err := protocol.ProcessBlocks(ctx, pc.UploadUserOption(ctx.GetContext(), testUser.ID), processor, proto.GetBlockstoreFlusher())
 
 				// Assert the error
 				if tc.expectError {
