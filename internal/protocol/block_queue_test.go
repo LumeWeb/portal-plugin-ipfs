@@ -8,13 +8,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gammazero/workerpool"
 	blocks "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
-	"github.com/gammazero/workerpool"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 	testifymock "github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	protocoltestmocks "go.lumeweb.com/portal-plugin-ipfs/internal/protocol/mock_tests"
+	"go.lumeweb.com/portal-plugin-ipfs/internal/protocol/store"
 	"go.lumeweb.com/portal-plugin-ipfs/internal/testing/mocks"
 	"go.lumeweb.com/portal/core"
 	"go.uber.org/zap"
@@ -69,6 +71,63 @@ func TestBlockQueue_QueueBlock_Success(t *testing.T) {
 
 	// Wait for async processing
 	bp.wp.StopWait()
+}
+
+// TestBlockQueue_InvalidBlockCollected verifies that a block failing CID
+// verification is collected (metric + collection), not retried, and does not
+// abort the workflow; a corrupt root is caught later by the root gate.
+func TestBlockQueue_InvalidBlockCollected(t *testing.T) {
+	mockNode := mocks.NewMockIPFSNode(t)
+
+	blk := testBlock(1)
+	mockNode.EXPECT().AddBlock(testifymock.Anything, testifymock.Anything).
+		Return(&store.InvalidBlockError{Cid: blk.Cid(), Algorithm: 0x12, Reason: "hash mismatch"}).Once()
+
+	before := invalidBlocksMetric(t)
+
+	bp := newTestBlockQueue(t, mockNode, 1)
+	defer bp.release()
+
+	err := bp.processBlock(context.Background(), &blockJob{Block: blk})
+	require.NoError(t, err) // invalid blocks do not abort the workflow
+
+	invalid := bp.snapshotInvalid()
+	require.Len(t, invalid, 1)
+	assert.True(t, invalid[0].Equals(blk.Cid()))
+
+	assert.InDelta(t, before+1, invalidBlocksMetric(t), 0.0001)
+}
+
+// TestFilterOutInvalid verifies invalid CIDs are excluded from the done set so
+// they never reach reservations, pins, or upload processing.
+func TestFilterOutInvalid(t *testing.T) {
+	done := []cid.Cid{testBlock(1).Cid(), testBlock(2).Cid(), testBlock(3).Cid()}
+	invalid := []cid.Cid{testBlock(2).Cid()}
+
+	out := filterOutInvalid(done, invalid)
+	require.Len(t, out, 2)
+	assert.True(t, out[0].Equals(testBlock(1).Cid()))
+	assert.True(t, out[1].Equals(testBlock(3).Cid()))
+
+	// No invalids: passthrough.
+	same := filterOutInvalid(done, nil)
+	assert.Len(t, same, 3)
+}
+
+// invalidBlocksMetric reads the invalid-blocks counter from a private registry
+// so delta assertions stay robust across tests.
+func invalidBlocksMetric(t *testing.T) float64 {
+	t.Helper()
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(InvalidBlocksTotal)
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	for _, f := range families {
+		if f.GetName() == MetricInvalidBlocks && len(f.GetMetric()) > 0 {
+			return f.GetMetric()[0].GetCounter().GetValue()
+		}
+	}
+	return 0
 }
 
 func TestBlockQueue_QueueBlock_MultipleBlocks(t *testing.T) {

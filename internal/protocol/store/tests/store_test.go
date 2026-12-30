@@ -18,6 +18,11 @@ var (
 		coreTesting.WithSQLitePluginMigrations(internal.ProtocolName, migrations.GetSQLite()),
 		util.GetProtocolMock(),
 		coreTesting.WithProtocolConfig(internal.ProtocolName, &pluginConfig.ProtocolConfig{}),
+		func(ctx coreTesting.TestContext) (coreTesting.TestContext, error) {
+			// Register the plugin's hash verifiers so ingest-time verification works.
+			internal.RegisterHashes()
+			return ctx, nil
+		},
 	)
 )
 

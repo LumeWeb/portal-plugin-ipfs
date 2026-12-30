@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 
@@ -9,10 +10,11 @@ import (
 	"github.com/ipfs/go-cid"
 	ds "github.com/ipfs/go-datastore"
 	format "github.com/ipfs/go-ipld-format"
+	contentUnixFS "go.lumeweb.com/ipfs-content/unixfs"
+	"go.lumeweb.com/portal-plugin-ipfs/internal/protocol/store"
 	"go.lumeweb.com/portal-plugin-ipfs/internal/upload"
 	"go.lumeweb.com/portal/core"
 	"go.uber.org/zap"
-	contentUnixFS "go.lumeweb.com/ipfs-content/unixfs"
 )
 
 // FileBlockProcessor implements BlockProcessor for individual files
@@ -207,6 +209,12 @@ func (fp *FileBlockProcessor) processFile(ctx context.Context) error {
 	// Create the UnixFS node from the file using injected dependencies
 	node, err := fp.nodeGenerator.CreateNode(ctx, seekableFile)
 	if err != nil {
+		// Count generated nodes that failed CID verification. The upload
+		// still fails: a corrupt generated root must never be pinned or served.
+		var invalidErr *store.InvalidBlockError
+		if errors.As(err, &invalidErr) {
+			InvalidBlocksTotal.Inc()
+		}
 		logger.Error("Failed to create UnixFS node from file", zap.Error(err))
 		return err
 	}

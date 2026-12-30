@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"go.lumeweb.com/portal-plugin-ipfs/internal"
+	"go.lumeweb.com/portal-plugin-ipfs/internal/protocol/store"
 	"go.lumeweb.com/portal-plugin-ipfs/internal/protocol/store/downloader"
 	"go.lumeweb.com/portal-plugin-ipfs/internal/testing/mocks"
 	"go.lumeweb.com/portal/core"
@@ -330,43 +331,76 @@ func TestBlockDownloader_HashMismatch(t *testing.T) {
 		mockStorage.EXPECT().DownloadObjectWithOptions(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 			Return(&mockReadCloser{Reader: strings.NewReader("incorrect data")}, nil).Once()
 
-		// Call Get
+		// Call Get — wrong bytes for the CID are rejected as invalid
 		block, err := bd.Get(context.Background(), testCid)
 		assert.Error(tb, err)
 		assert.Nil(tb, block)
-		assert.Contains(t, err.Error(), "block hash mismatch")
+		assert.ErrorIs(t, err, store.ErrInvalidBlock)
 	}, ipfsTestConfig)
 }
 
-func TestBlockDownloader_VerifyError(t *testing.T) {
+// runDownloaderVerifyCase downloads data through the mock storage for a CID of
+// the given hash algorithm and asserts verification passes or fails closed.
+func runDownloaderVerifyCase(tb coreTesting.TB, ctx coreTesting.TestContext, algo uint64, data string, wantErr bool) {
+	mockStore := mocks.NewMockMetadataStore(tb)
+	mockStorage := core.GetService[*coreTesting.MockStorageService](ctx, core.STORAGE_SERVICE)
+
+	bd, err := downloader.NewBlockDownloader(ctx, mockStore, 2)
+	require.NoError(tb, err)
+
+	mh, err := multihash.Sum([]byte(data), algo, -1)
+	require.NoError(tb, err)
+	testCid := cid.NewCidV1(cid.Raw, mh)
+
+	mockStore.EXPECT().BlockExists(mock.Anything, testCid).Return(nil).Once()
+	// The downloader's async queue-related path queries siblings/children after
+	// resolution; tolerate either order (matches the happy-path test pattern).
+	mockStore.EXPECT().BlockSiblings(mock.Anything, testCid, 64).Return([]cid.Cid{}, nil).Maybe()
+	mockStore.EXPECT().BlockChildren(mock.Anything, testCid, mock.Anything).Return([]cid.Cid{}, nil).Maybe()
+	mockStorage.EXPECT().DownloadObjectWithOptions(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		Return(&mockReadCloser{Reader: strings.NewReader(data)}, nil).Once()
+
+	block, err := bd.Get(context.Background(), testCid)
+	if wantErr {
+		assert.Error(tb, err)
+		assert.Nil(tb, block)
+		assert.ErrorIs(tb, err, store.ErrInvalidBlock)
+		return
+	}
+	require.NoError(tb, err)
+	require.NotNil(tb, block)
+	assert.True(tb, block.Cid().Equals(testCid))
+}
+
+// TestBlockDownloader_SHA1Verified covers legacy SHA1 CIDs: the algorithm is
+// registered with a real verifier, so it verifies end-to-end.
+func TestBlockDownloader_SHA1Verified(t *testing.T) {
 	coreTesting.RunTestCase(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
-		// Create a mock MetadataStore
-		mockStore := mocks.NewMockMetadataStore(t)
+		runDownloaderVerifyCase(tb, ctx, multihash.SHA1, "test data", false)
+	}, ipfsTestConfig)
+}
 
-		mockStorage := core.GetService[*coreTesting.MockStorageService](ctx, core.STORAGE_SERVICE)
+// TestBlockDownloader_BLAKE2bVerified covers BLAKE2b-256 CIDs end-to-end:
+// verification follows the registry instead of rejecting non-SHA2-256 hashes.
+func TestBlockDownloader_BLAKE2bVerified(t *testing.T) {
+	coreTesting.RunTestCase(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		runDownloaderVerifyCase(tb, ctx, multihash.Names["blake2b-256"], "blake2b data", false)
+	}, ipfsTestConfig)
+}
 
-		// Configure the BlockDownloaderDefault
-		bd, err := downloader.NewBlockDownloader(ctx, mockStore, 2)
-		require.NoError(tb, err)
+// TestBlockDownloader_SHA3Verified covers SHA3-256 CIDs end-to-end.
+func TestBlockDownloader_SHA3Verified(t *testing.T) {
+	coreTesting.RunTestCase(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		runDownloaderVerifyCase(tb, ctx, multihash.SHA3_256, "sha3 data", false)
+	}, ipfsTestConfig)
+}
 
-		// Create a test CID with an invalid multihash type
-		mh, err := multihash.Sum([]byte("test data"), multihash.SHA1, -1)
-		require.NoError(tb, err)
-		testCid := cid.NewCidV1(cid.Raw, mh)
-
-		// Mock the BlockExists call
-		mockStore.EXPECT().BlockExists(mock.Anything, testCid).Return(nil).Once()
-
-		// Mock the DownloadObjectWithOptions call
-		mockStorage.EXPECT().DownloadObjectWithOptions(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
-			Return(&mockReadCloser{Reader: strings.NewReader("test data")}, nil).Once()
-
-		// Call Get
-		block, err := bd.Get(context.Background(), testCid)
-		if assert.Error(tb, err) {
-			assert.Nil(tb, block)
-			assert.Contains(tb, err.Error(), "unsupported hash function")
-		}
+// TestBlockDownloader_UnregisteredAlgorithmRejected fails closed: SHA2-512 is a
+// valid IPFS hash but is not in the plugin's registry, so download verification
+// rejects it: the registry gates which hash algorithms are admitted.
+func TestBlockDownloader_UnregisteredAlgorithmRejected(t *testing.T) {
+	coreTesting.RunTestCase(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		runDownloaderVerifyCase(tb, ctx, multihash.SHA2_512, "sha512 data", true)
 	}, ipfsTestConfig)
 }
 

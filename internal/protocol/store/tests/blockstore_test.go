@@ -10,6 +10,7 @@ import (
 	blocks "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
 	format "github.com/ipfs/go-ipld-format"
+	"github.com/multiformats/go-multihash"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -549,6 +550,33 @@ func TestBlockStore_Put_ImportNotAvailableDegrades(t *testing.T) {
 		// Assert — metadata is still queued and flushed
 		err = bs.Flush(context.Background())
 		require.NoError(tb, err)
+	}, ipfsTestConfig)
+}
+
+// TestBlockStore_Put_RejectsInvalidBytes verifies ingest-time verification:
+// wrong bytes for the CID are rejected before any storage call, for every
+// registered algorithm. No UploadObject or BatchPin
+// expectations are registered — any storage call would fail as unexpected.
+func TestBlockStore_Put_RejectsInvalidBytes(t *testing.T) {
+	coreTesting.RunTestCase(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		mockDownloader := localMocks.NewMockBlockDownloader(t)
+		mockMetadata := localMocks.NewMockMetadataStore(t)
+		bs, err := store.NewBlockStore(ctx, mockDownloader, mockMetadata, nil)
+		require.NoError(tb, err)
+
+		for _, algo := range []uint64{multihash.SHA2_256, multihash.Names["blake2b-256"], multihash.SHA3_256} {
+			rightData := []byte("right-data")
+			mh, err := multihash.Sum(rightData, algo, -1)
+			require.NoError(tb, err)
+			c := cid.NewCidV1(cid.Raw, mh)
+
+			// Block claims the CID of rightData but carries different bytes.
+			blk, err := blocks.NewBlockWithCid([]byte("wrong-data"), c)
+			require.NoError(tb, err)
+
+			err = bs.Put(pc.UploadUserOption(context.Background(), 1), blk)
+			assert.ErrorIs(tb, err, store.ErrInvalidBlock, "algorithm %#x should be rejected", algo)
+		}
 	}, ipfsTestConfig)
 }
 

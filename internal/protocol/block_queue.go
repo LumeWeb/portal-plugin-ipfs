@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"runtime"
@@ -70,6 +71,12 @@ type BlockQueue struct {
 	errOnce     sync.Once
 	failedCount atomic.Int32
 	onPersisted func(cid.Cid)
+
+	// invalidMu guards invalidCIDs: blocks whose bytes failed CID verification.
+	// They are excluded from storage, metadata and pins without aborting the
+	// workflow; a corrupt root is still caught by the root gate.
+	invalidMu   sync.Mutex
+	invalidCIDs []cid.Cid
 }
 
 // NewBlockQueue creates a new BlockQueue instance.
@@ -158,6 +165,14 @@ func (bp *BlockQueue) processBlockInternal(ctx context.Context, job *blockJob) e
 	defer span.End()
 
 	if err := bp.proto.GetNode().AddBlock(ctx, job.Block); err != nil {
+		var invalidErr *store.InvalidBlockError
+		if errors.As(err, &invalidErr) {
+			// Invalid blocks never reach storage, metadata or pins. Collecting
+			// and returning nil keeps the retry wrapper and error recorder quiet —
+			// invalid CIDs are reported at end of processing instead.
+			bp.collectInvalid(job.Block.Cid())
+			return nil
+		}
 		return fmt.Errorf("failed to add block: %w", err)
 	}
 
@@ -166,6 +181,26 @@ func (bp *BlockQueue) processBlockInternal(ctx context.Context, job *blockJob) e
 	}
 
 	return nil
+}
+
+// collectInvalid records a verification failure: metric increment, collection,
+// and per-block error reporting.
+func (bp *BlockQueue) collectInvalid(c cid.Cid) {
+	InvalidBlocksTotal.Inc()
+
+	bp.invalidMu.Lock()
+	bp.invalidCIDs = append(bp.invalidCIDs, c)
+	bp.invalidMu.Unlock()
+
+	bp.logger.Error("Block failed CID verification and was excluded from storage",
+		zap.String("CID", c.String()))
+}
+
+// snapshotInvalid returns a copy of the collected invalid CIDs.
+func (bp *BlockQueue) snapshotInvalid() []cid.Cid {
+	bp.invalidMu.Lock()
+	defer bp.invalidMu.Unlock()
+	return append([]cid.Cid(nil), bp.invalidCIDs...)
 }
 
 // recordError records the first critical error and cancels processing.
@@ -185,20 +220,20 @@ func (bp *BlockQueue) recordError(err error) {
 // any buffered metadata through the provided Flusher.
 // requestCtx carries the trace context from the upload request so that
 // block processing spans chain to the upload trace.
-func ProcessBlocks(ctx core.Context, requestCtx context.Context, processor BlockProcessor, flusher store.Flusher) ([]cid.Cid, []cid.Cid, error) {
+func ProcessBlocks(ctx core.Context, requestCtx context.Context, processor BlockProcessor, flusher store.Flusher) ([]cid.Cid, []cid.Cid, []cid.Cid, error) {
 	protoInterface := core.GetProtocol(internal.ProtocolName)
 	if protoInterface == nil {
-		return nil, nil, fmt.Errorf("protocol %s not found", internal.ProtocolName)
+		return nil, nil, nil, fmt.Errorf("protocol %s not found", internal.ProtocolName)
 	}
 	proto, ok := protoInterface.(ProtoNode)
 	if !ok {
-		return nil, nil, fmt.Errorf("protocol has unexpected type, expected ProtoNode")
+		return nil, nil, nil, fmt.Errorf("protocol has unexpected type, expected ProtoNode")
 	}
 	logger := ctx.Logger()
 
 	bp := NewBlockQueue(ctx, requestCtx, proto, logger)
 	if bp == nil {
-		return nil, nil, fmt.Errorf("failed to create block queue")
+		return nil, nil, nil, fmt.Errorf("failed to create block queue")
 	}
 	defer bp.release()
 
@@ -219,12 +254,12 @@ func ProcessBlocks(ctx core.Context, requestCtx context.Context, processor Block
 			break
 		}
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to get next block: %w", err)
+			return nil, nil, nil, fmt.Errorf("failed to get next block: %w", err)
 		}
 
 		if err := bp.queueBlock(block); err != nil {
 			if !isContextCanceled(err) {
-				return nil, nil, fmt.Errorf("failed to queue block %s: %w", block.Cid().String(), err)
+				return nil, nil, nil, fmt.Errorf("failed to queue block %s: %w", block.Cid().String(), err)
 			}
 			break
 		}
@@ -240,28 +275,65 @@ func ProcessBlocks(ctx core.Context, requestCtx context.Context, processor Block
 	// Wait for all queued work to complete
 	bp.wp.StopWait()
 
-	// Flush any remaining buffered metadata to the database.
-	// Detach from bp.ctx so the flush succeeds even if it was canceled
-	// by a block processing failure — the metadata for already-processed
-	// blocks must be persisted regardless, or their S3 uploads become orphans.
+	// Detach from bp.ctx so the flush survives a processing failure: metadata
+	// for already-processed blocks must persist, or their S3 uploads orphan.
 	if flusher != nil {
 		if err := flusher.Flush(core.DetachContext(bp.ctx)); err != nil {
-			return nil, nil, fmt.Errorf("failed to flush metadata: %w", err)
+			return nil, nil, nil, fmt.Errorf("failed to flush metadata: %w", err)
 		}
+	}
+
+	// Report verification failures collected during processing, then exclude
+	// those CIDs from the done set so they never reach reservations, pins, or
+	// upload processing. CAR processors mark Done at queue time; archive/file
+	// processors mark it only after successful persistence, so the filter is a
+	// no-op for them.
+	invalid := bp.snapshotInvalid()
+	if len(invalid) > 0 {
+		logger.Error("Blocks failed CID verification during upload",
+			zap.Int("count", len(invalid)),
+			zap.Strings("cids", cidStrings(invalid)))
 	}
 
 	// Check for errors
 	select {
 	case err := <-bp.errChan:
-		return nil, nil, fmt.Errorf("block processing failed: %w", err)
+		return nil, nil, nil, fmt.Errorf("block processing failed: %w", err)
 	default:
 	}
 
 	if err := bp.ctx.Err(); err != nil && !isContextCanceled(err) {
-		return nil, nil, fmt.Errorf("block processing failed: %w", err)
+		return nil, nil, nil, fmt.Errorf("block processing failed: %w", err)
 	}
 
-	return processor.GetDoneCIDs(), processor.Roots(), nil
+	return filterOutInvalid(processor.GetDoneCIDs(), invalid), processor.Roots(), invalid, nil
+}
+
+// filterOutInvalid removes invalid CIDs from the done set.
+func filterOutInvalid(done []cid.Cid, invalid []cid.Cid) []cid.Cid {
+	if len(invalid) == 0 {
+		return done
+	}
+	skip := make(map[string]struct{}, len(invalid))
+	for _, c := range invalid {
+		skip[c.String()] = struct{}{}
+	}
+	out := make([]cid.Cid, 0, len(done))
+	for _, c := range done {
+		if _, bad := skip[c.String()]; !bad {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// cidStrings renders CIDs for logging.
+func cidStrings(cids []cid.Cid) []string {
+	out := make([]string, 0, len(cids))
+	for _, c := range cids {
+		out = append(out, c.String())
+	}
+	return out
 }
 
 // release releases the resources used by the BlockQueue.

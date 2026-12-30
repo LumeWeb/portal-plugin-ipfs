@@ -18,12 +18,12 @@ import (
 	pluginCore "go.lumeweb.com/portal-plugin-ipfs/core"
 	"go.lumeweb.com/portal-plugin-ipfs/internal"
 	pc "go.lumeweb.com/portal-plugin-ipfs/internal/protocol/context"
+	"go.lumeweb.com/portal-plugin-ipfs/internal/protocol/store"
 	"go.lumeweb.com/portal/core"
 	"go.opentelemetry.io/otel/attribute"
 
 	blocks "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
-	mh "github.com/multiformats/go-multihash"
 	"go.uber.org/zap"
 )
 
@@ -175,18 +175,11 @@ func (bd *BlockDownloaderDefault) downloadBlockData(ctx context.Context, c cid.C
 		return nil, fmt.Errorf("failed to read block: %w", err)
 	}
 
-	// Check if the hash function is supported before verifying
-	mhType := c.Prefix().MhType
-	// TODO: Maybe allow other hash types?
-	if mhType != mh.SHA2_256 {
-		return nil, fmt.Errorf("unsupported hash function: %d", mhType)
-	}
-
-	h, err := mh.Sum(blockBuf.Bytes(), mhType, -1)
-	if err != nil {
-		return nil, fmt.Errorf("failed to verify block: %w", err)
-	} else if c.Hash().HexString() != h.HexString() {
-		return nil, fmt.Errorf("block hash mismatch: expected %s, actual %s", c.Hash().HexString(), h.HexString())
+	// Registry-driven verification: the same supported-hash
+	// registry as ingest, so BLAKE2b/SHA3 CIDs verify end-to-end instead of being
+	// rejected; unregistered algorithms fail closed.
+	if err := store.VerifyCidData(c, blockBuf.Bytes()); err != nil {
+		return nil, err
 	}
 
 	// Note: Download emission is handled by BlockStore.Get which has access to

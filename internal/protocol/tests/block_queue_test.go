@@ -5,8 +5,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
+	blocks "github.com/ipfs/go-block-format"
+	"github.com/ipfs/go-cid"
 	"github.com/ipld/go-car/v2"
 	"go.lumeweb.com/portal-plugin-ipfs/internal"
 	"go.lumeweb.com/portal-plugin-ipfs/internal/protocol"
@@ -81,7 +84,15 @@ func TestProcessCarIntegration(t *testing.T) {
 					require.NoError(t, err)
 				}
 				// Open the CAR file directly from ipfs-content fixtures
-				carFile, err := os.Open(filepath.Join(fixtures.FixturesDir, tc.carFileName))
+				// Fixtures are produced by `go generate ./...`, which CI runs before tests.
+				// Skip when one is absent locally so the suite stays green; CI always
+				// generates them and exercises every case in full.
+				fixturePath := filepath.Join(fixtures.FixturesDir, tc.carFileName)
+				if _, statErr := os.Stat(fixturePath); statErr != nil {
+					t.Skipf("fixture %s not generated; run `go generate ./internal/testing/fixtures` (CI runs go generate)", tc.carFileName)
+				}
+
+				carFile, err := os.Open(fixturePath)
 				require.NoError(t, err)
 				defer func(carFile *os.File) {
 					err := carFile.Close()
@@ -114,7 +125,7 @@ func TestProcessCarIntegration(t *testing.T) {
 				require.NoError(t, createErr)
 
 				// Call the ProcessBlocks function
-				processedCIDs, _, err := protocol.ProcessBlocks(ctx, pc.UploadUserOption(ctx.GetContext(), testUser.ID), processor, proto.GetBlockstoreFlusher())
+				processedCIDs, _, _, err := protocol.ProcessBlocks(ctx, pc.UploadUserOption(ctx.GetContext(), testUser.ID), processor, proto.GetBlockstoreFlusher())
 
 				// Assert the error
 				if tc.expectError {
@@ -165,4 +176,104 @@ func TestProcessCarIntegration(t *testing.T) {
 			)
 		})
 	}
+}
+
+// fakeBlockProcessor feeds a fixed set of blocks to ProcessBlocks so an invalid-CID
+// path can be exercised end-to-end without CAR fixtures. It mirrors the
+// BlockProcessor contract (Next until EOF, Done records processed CIDs, Roots).
+type fakeBlockProcessor struct {
+	mu     sync.Mutex
+	blocks []blocks.Block
+	roots  []cid.Cid
+	idx    int
+	done   []cid.Cid
+}
+
+func (f *fakeBlockProcessor) Next() (blocks.Block, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.idx >= len(f.blocks) {
+		return nil, io.EOF
+	}
+	b := f.blocks[f.idx]
+	f.idx++
+	return b, nil
+}
+
+func (f *fakeBlockProcessor) Roots() []cid.Cid { return f.roots }
+
+func (f *fakeBlockProcessor) Done(c cid.Cid) {
+	f.mu.Lock()
+	f.done = append(f.done, c)
+	f.mu.Unlock()
+}
+
+func (f *fakeBlockProcessor) GetDoneCIDs() []cid.Cid {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]cid.Cid(nil), f.done...)
+}
+
+func (f *fakeBlockProcessor) Release() {}
+
+// blockWithCID pairs arbitrary data with an arbitrary CID so a test can build a
+// block whose declared CID does not match its bytes.
+func blockWithCID(data []byte, c cid.Cid) blocks.Block {
+	b, err := blocks.NewBlockWithCid(data, c)
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+// rawSHA256CID derives the raw sha256 CID for data.
+func rawSHA256CID(data []byte) cid.Cid {
+	c, err := cid.NewPrefixV1(cid.Raw, 0x12).Sum(data)
+	if err != nil {
+		panic(err)
+	}
+	return c
+}
+
+// TestProcessBlocks_SurfacesInvalidAndExcludesFromDone verifies that when a block
+// fails CID verification mid-upload, ProcessBlocks reports it in the invalid set
+// and excludes it from the processed CID set, so an incomplete DAG can never be
+// promoted to a pin.
+func TestProcessBlocks_SurfacesInvalidAndExcludesFromDone(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(t coreTesting.TB, ctx coreTesting.TestContext) {
+		proto := core.GetProtocol(internal.ProtocolName).(*protocol.Protocol)
+
+		userSvc := core.GetService[core.UserService](ctx, core.USER_SERVICE)
+		testUser, err := userSvc.CreateAccount(context.Background(), "test-invalid-block@example.com", "testpassword123", false)
+		require.NoError(t, err)
+
+		validData := []byte("valid-block-payload")
+		validBlk := blockWithCID(validData, rawSHA256CID(validData))
+
+		corruptData := []byte("corrupt-payload")
+		invalidBlk := blockWithCID(corruptData, rawSHA256CID([]byte("some-other-data")))
+
+		proc := &fakeBlockProcessor{
+			blocks: []blocks.Block{validBlk, invalidBlk},
+			roots:  []cid.Cid{validBlk.Cid()},
+		}
+
+		allCIDs, rootCIDs, invalid, err := protocol.ProcessBlocks(
+			ctx, pc.UploadUserOption(ctx.GetContext(), testUser.ID), proc, proto.GetBlockstoreFlusher(),
+		)
+		require.NoError(t, err)
+
+		require.Len(t, invalid, 1)
+		require.True(t, invalid[0].Equals(invalidBlk.Cid()))
+
+		processed := make(map[string]struct{}, len(allCIDs))
+		for _, c := range allCIDs {
+			processed[c.String()] = struct{}{}
+		}
+		require.NotContains(t, processed, invalidBlk.Cid().String())
+		require.Contains(t, processed, validBlk.Cid().String())
+
+		require.Len(t, rootCIDs, 1)
+		require.True(t, rootCIDs[0].Equals(validBlk.Cid()))
+	}, GetStandardTestOptions()...)
 }
