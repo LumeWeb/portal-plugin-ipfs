@@ -44,7 +44,7 @@ func TestBlockStore_Get(t *testing.T) {
 		// Mock the upload service's GetUpload method for download attribution
 		mockUploadService := core.GetService[*mocks.MockUploadService](ctx, core.UPLOAD_SERVICE)
 		if mockUploadService != nil {
-			mockUploadService.EXPECT().GetUpload(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+			mockUploadService.EXPECT().GetUpload(mock.Anything, mock.Anything, mock.Anything).Return(nil, nil).Maybe()
 		}
 
 		// Act
@@ -162,7 +162,7 @@ func TestBlockStore_TrackerAttribution(t *testing.T) {
 				Protocol: "ipfs",
 				Size:     uint64(len(testData)),
 			}
-			mockUploadService.EXPECT().GetUpload(mock.Anything, mock.Anything).Return(upload, nil).Maybe()
+			mockUploadService.EXPECT().GetUpload(mock.Anything, mock.Anything, mock.Anything).Return(upload, nil).Maybe()
 
 			block, err := bs.Get(ctx, testCid)
 			require.NoError(tb, err)
@@ -191,7 +191,7 @@ func TestBlockStore_TrackerAttribution(t *testing.T) {
 
 			// Mock the upload service GetUpload
 			mockUploadService := core.GetService[*mocks.MockUploadService](ctx, core.UPLOAD_SERVICE)
-			mockUploadService.EXPECT().GetUpload(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+			mockUploadService.EXPECT().GetUpload(mock.Anything, mock.Anything, mock.Anything).Return(nil, nil).Maybe()
 
 			block, err := bs.Get(ctx, testCid)
 			require.NoError(tb, err)
@@ -234,7 +234,7 @@ func TestBlockStore_ClientIPContext(t *testing.T) {
 				Size:     uint64(len(testData)),
 			}
 			mockUploadService := core.GetService[*mocks.MockUploadService](ctx, core.UPLOAD_SERVICE)
-			mockUploadService.EXPECT().GetUpload(mock.Anything, mock.Anything).Return(upload, nil).Maybe()
+			mockUploadService.EXPECT().GetUpload(mock.Anything, mock.Anything, mock.Anything).Return(upload, nil).Maybe()
 
 			// Simulate peer requests (these should NOT be used because clientIP is set)
 			mockTracker.AddRequest(testCid, "10.0.0.50")
@@ -276,7 +276,7 @@ func TestBlockStore_ClientIPContext(t *testing.T) {
 				Size:     uint64(len(testData)),
 			}
 			mockUploadService := core.GetService[*mocks.MockUploadService](ctx, core.UPLOAD_SERVICE)
-			mockUploadService.EXPECT().GetUpload(mock.Anything, mock.Anything).Return(upload, nil).Maybe()
+			mockUploadService.EXPECT().GetUpload(mock.Anything, mock.Anything, mock.Anything).Return(upload, nil).Maybe()
 
 			// Simulate peer requests
 			mockTracker.AddRequest(testCid, "10.0.0.60")
@@ -658,7 +658,7 @@ func TestBlockStore_VirtualReadEnabled(t *testing.T) {
 		// Mock the upload service's GetUpload method for download attribution
 		mockUploadService := core.GetService[*mocks.MockUploadService](ctx, core.UPLOAD_SERVICE)
 		if mockUploadService != nil {
-			mockUploadService.EXPECT().GetUpload(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+			mockUploadService.EXPECT().GetUpload(mock.Anything, mock.Anything, mock.Anything).Return(nil, nil).Maybe()
 		}
 
 		block, err := bs.Get(readCtx, testCid)
@@ -815,7 +815,7 @@ func TestBlockStore_VirtualReadDisabled(t *testing.T) {
 		// Mock the upload service's GetUpload method for download attribution
 		mockUploadService := core.GetService[*mocks.MockUploadService](ctx, core.UPLOAD_SERVICE)
 		if mockUploadService != nil {
-			mockUploadService.EXPECT().GetUpload(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+			mockUploadService.EXPECT().GetUpload(mock.Anything, mock.Anything, mock.Anything).Return(nil, nil).Maybe()
 		}
 
 		block, err := bs.Get(normalCtx, testCid)

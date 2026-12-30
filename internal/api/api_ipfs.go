@@ -65,7 +65,7 @@ func (a API) handleRawBlockRequest(ctx httputil.RequestContext, _cid cid.Cid, w 
 		return apiErr
 	}
 
-	upload, err := a.coreUploadService.GetUpload(reqCtx, internal.NewIPFSHash(_cid))
+	upload, err := a.coreUploadService.GetUpload(reqCtx, internal.ProtocolName, internal.NewIPFSHash(_cid))
 	if err != nil {
 		a.Logger().Error("Failed to get upload", zap.Error(err))
 		apiErr := NewError(ErrKeyUploadNotFound, err)

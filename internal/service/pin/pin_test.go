@@ -213,8 +213,8 @@ func TestPinService_DeletePin(t *testing.T) {
 
 		// Setup mock expectations
 		hash := internal.NewIPFSHash(testCID)
-		corePinService.EXPECT().GetPinByHash(mock.Anything, hash, uint(0)).Return(nil, nil).Maybe()
-		corePinService.EXPECT().DeletePinByHash(mock.Anything, hash, uint(0)).Return(nil).Maybe()
+		corePinService.EXPECT().GetPinByHash(mock.Anything, mock.Anything, hash, uint(0)).Return(nil, nil).Maybe()
+		corePinService.EXPECT().DeletePinByHash(mock.Anything, mock.Anything, hash, uint(0)).Return(nil).Maybe()
 		fileManagerService.EXPECT().DeleteFilePathSmart(mock.Anything, uint(0), testCID.Bytes()).Return(nil).Maybe()
 
 		// Add the pin to the database
@@ -255,8 +255,8 @@ func TestPinService_DeletePin_NotifyOwnerCIDUnpinned(t *testing.T) {
 
 		// Setup mock expectations
 		hash := internal.NewIPFSHash(testCID)
-		corePinService.EXPECT().GetPinByHash(mock.Anything, hash, uint(0)).Return(nil, nil).Maybe()
-		corePinService.EXPECT().DeletePinByHash(mock.Anything, hash, uint(0)).Return(nil).Maybe()
+		corePinService.EXPECT().GetPinByHash(mock.Anything, mock.Anything, hash, uint(0)).Return(nil, nil).Maybe()
+		corePinService.EXPECT().DeletePinByHash(mock.Anything, mock.Anything, hash, uint(0)).Return(nil).Maybe()
 		fileManagerService.EXPECT().DeleteFilePathSmart(mock.Anything, uint(0), testCID.Bytes()).Return(nil).Maybe()
 		websiteSvc.EXPECT().
 			NotifyOwnerCIDUnpinned(mock.Anything, testCID.String()).
@@ -291,7 +291,7 @@ func TestPinService_DeletePin_NotifyOwnerCIDUnpinned_OtherPinsRemain(t *testing.
 		pin2 := &pluginDb.IPFSPin{CID: testCID.Bytes(), RequestID: types.NewBinUUID()}
 
 		hash := internal.NewIPFSHash(testCID)
-		corePinService.EXPECT().GetPinByHash(mock.Anything, hash, uint(0)).Return(nil, nil).Maybe()
+		corePinService.EXPECT().GetPinByHash(mock.Anything, mock.Anything, hash, uint(0)).Return(nil, nil).Maybe()
 		fileManagerService.EXPECT().DeleteFilePathSmart(mock.Anything, uint(0), testCID.Bytes()).Return(nil).Maybe()
 		// websiteSvc is a strict mock with no NotifyOwnerCIDUnpinned
 		// expectation: any call would panic, proving it is not invoked.
@@ -512,8 +512,8 @@ func TestPinService_DeletePinForUser_Success(t *testing.T) {
 
 		// Setup mock expectations
 		hash := internal.NewIPFSHash(testCID)
-		corePinService.EXPECT().GetPinByHash(mock.Anything, hash, userID).Return(nil, nil).Maybe()
-		corePinService.EXPECT().DeletePinByHash(mock.Anything, hash, userID).Return(nil).Maybe()
+		corePinService.EXPECT().GetPinByHash(mock.Anything, mock.Anything, hash, userID).Return(nil, nil).Maybe()
+		corePinService.EXPECT().DeletePinByHash(mock.Anything, mock.Anything, hash, userID).Return(nil).Maybe()
 		fileManagerService.EXPECT().DeleteFilePathSmart(mock.Anything, userID, testCID.Bytes()).Return(nil).Maybe()
 
 		// Add pin to database
