@@ -58,7 +58,7 @@ require (
 	go.lumeweb.com/portal v0.5.2-0.20261230024322-6eaa0b47b348
 	go.lumeweb.com/portal-middleware v0.3.8
 	go.lumeweb.com/portal-plugin-core v0.1.0
-	go.lumeweb.com/portal-plugin-dashboard v0.3.1-0.20260911165854-4c8f9a587763
+	go.lumeweb.com/portal-plugin-dashboard v0.3.1-0.20261221230823-3f24bfd9935e
 	go.lumeweb.com/portal-plugin-quota v0.1.0
 	go.lumeweb.com/portal-router v0.7.7
 	go.lumeweb.com/queryutil v0.3.27
