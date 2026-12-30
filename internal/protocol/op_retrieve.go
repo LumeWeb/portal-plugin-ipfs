@@ -198,6 +198,11 @@ func (h *RetrieveOperationHandler) Execute(ctx context.Context, req *models.Requ
 			}
 		}
 
+		// Best-effort space convergence for the single root block; logged only.
+		if convErr := ConvergePinnedBlocks(h.Context(), proto, *req.UserID, []cid.Cid{c}); convErr != nil {
+			h.Logger().Warn("Space convergence failed", zap.Error(convErr))
+		}
+
 		// Persist the root CID so the store/confirm operations can process it.
 		workflowData.Cids = []string{c.String()}
 		err = h.UpdateWorkflowDataStruct(req.ID, &workflowData)
@@ -265,6 +270,13 @@ func (h *RetrieveOperationHandler) Execute(ctx context.Context, req *models.Requ
 			quota.ReleaseBlockReservationsMap(reservations)
 			cleanupDownloadReservation(checkResults.Download)
 			return err
+		}
+
+		// Best-effort space convergence: register the freshly pinned blocks in
+		// the pinning user's shared space. Failures are logged only and never
+		// fail the pin itself.
+		if convErr := ConvergePinnedBlocks(h.Context(), proto, *req.UserID, append([]cid.Cid{c}, validChildCids...)); convErr != nil {
+			h.Logger().Warn("Space convergence failed", zap.Error(convErr))
 		}
 	}
 
