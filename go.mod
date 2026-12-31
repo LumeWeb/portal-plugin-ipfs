@@ -55,7 +55,7 @@ require (
 	go.lumeweb.com/icann-tlds v0.1.0
 	go.lumeweb.com/ipfs-content v0.1.18
 	go.lumeweb.com/ipfs-sdk/dnsname v0.1.64
-	go.lumeweb.com/portal v0.5.2-0.20261230080328-39947a923dae
+	go.lumeweb.com/portal v0.5.2-0.20261231021109-e52729ddd58b
 	go.lumeweb.com/portal-middleware v0.3.8
 	go.lumeweb.com/portal-plugin-core v0.1.0
 	go.lumeweb.com/portal-plugin-dashboard v0.3.1-0.20260911165854-4c8f9a587763

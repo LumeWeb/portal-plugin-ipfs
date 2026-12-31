@@ -53,16 +53,15 @@ func convergeTestOptions(renter *mocks.MockRenterService, storage *mocks.MockSto
 	}
 }
 
-// TestConvergePinnedBlocks_SpaceExistsSkipsImport covers case (a): when the
-// object is already pinned in the user's space, ImportObject must not run.
+// TestConvergePinnedBlocks_SpaceExistsSkipsImport covers case (a): when every
+// block is already pinned in the user's space, ImportObject must not run.
 func TestConvergePinnedBlocks_SpaceExistsSkipsImport(t *testing.T) {
 	c := testutil.GenerateTestCID(t, "converge-exists")
-	hash := internal.NewIPFSHash(c)
-	objectKey := []byte(hash.Multihash().B58String())
+	objectKeys := [][]byte{[]byte(internal.NewIPFSHash(c).Multihash().B58String())}
 
 	renter, storage, protoMock := newConvergeMocks(t)
-	renter.EXPECT().SpaceObjectExists(mock.Anything, convergeUserID, internal.ProtocolName, objectKey).
-		Return(true, nil).Times(1)
+	renter.EXPECT().ObjectsExistInSpace(mock.Anything, convergeUserID, internal.ProtocolName, objectKeys).
+		Return([]bool{true}, nil).Times(1)
 	// No ImportObject expectation is set: any call would fail the mock.
 
 	coreTesting.RunTestCaseWithDB(t, func(_ coreTesting.TB, ctx coreTesting.TestContext) {
@@ -75,11 +74,11 @@ func TestConvergePinnedBlocks_SpaceExistsSkipsImport(t *testing.T) {
 func TestConvergePinnedBlocks_SpaceMissingImportsOnce(t *testing.T) {
 	c := testutil.GenerateTestCID(t, "converge-missing")
 	hash := internal.NewIPFSHash(c)
-	objectKey := []byte(hash.Multihash().B58String())
+	objectKeys := [][]byte{[]byte(hash.Multihash().B58String())}
 
 	renter, storage, protoMock := newConvergeMocks(t)
-	renter.EXPECT().SpaceObjectExists(mock.Anything, convergeUserID, internal.ProtocolName, objectKey).
-		Return(false, nil).Times(1)
+	renter.EXPECT().ObjectsExistInSpace(mock.Anything, convergeUserID, internal.ProtocolName, objectKeys).
+		Return([]bool{false}, nil).Times(1)
 
 	var imports []convergeImportCall
 	storage.EXPECT().ImportObject(mock.Anything, convergeUserID, protoMock, mock.Anything).
@@ -98,19 +97,17 @@ func TestConvergePinnedBlocks_SpaceMissingImportsOnce(t *testing.T) {
 	require.Equal(t, hash.Multihash().B58String(), imports[0].hash.Multihash().B58String())
 }
 
-// TestConvergePinnedBlocks_ProbeErrorSkipsImport covers case (c): a non-nil
-// SpaceObjectExists error is an infrastructure failure. The block's membership
-// is unknown, so it must be skipped — never imported.
-func TestConvergePinnedBlocks_ProbeErrorSkipsImport(t *testing.T) {
+// TestConvergePinnedBlocks_BatchProbeErrorSkipsImport covers case (c): a non-nil
+// ObjectsExistInSpace error is a wholesale failure. Membership is unknown for
+// every block, so the batch is skipped and nothing is imported.
+func TestConvergePinnedBlocks_BatchProbeErrorSkipsImport(t *testing.T) {
 	c := testutil.GenerateTestCID(t, "converge-probe-error")
-	hash := internal.NewIPFSHash(c)
-	objectKey := []byte(hash.Multihash().B58String())
+	objectKeys := [][]byte{[]byte(internal.NewIPFSHash(c).Multihash().B58String())}
 
 	renter, storage, protoMock := newConvergeMocks(t)
-	renter.EXPECT().SpaceObjectExists(mock.Anything, convergeUserID, internal.ProtocolName, objectKey).
-		Return(false, errors.New("ledger lookup failed")).Times(1)
-	// No ImportObject expectation: an import here would mean the probe error
-	// was treated as "absent" instead of "unknown".
+	renter.EXPECT().ObjectsExistInSpace(mock.Anything, convergeUserID, internal.ProtocolName, objectKeys).
+		Return(nil, errors.New("ledger lookup failed")).Times(1)
+	// No ImportObject expectation: a wholesale probe failure must not import.
 
 	coreTesting.RunTestCaseWithDB(t, func(_ coreTesting.TB, ctx coreTesting.TestContext) {
 		require.NoError(t, protocol.ConvergePinnedBlocks(ctx, protoMock, convergeUserID, []cid.Cid{c}))
@@ -118,16 +115,15 @@ func TestConvergePinnedBlocks_ProbeErrorSkipsImport(t *testing.T) {
 }
 
 // TestConvergePinnedBlocks_NotImportableIsSwallowed covers case (d): an
-// ErrKeyRenterObjectNotImportable from ImportObject is a benign skip — the
+// ErrKeyRenterObjectNotImportable from ImportObject is a benign skip - the
 // helper returns nil and does not panic.
 func TestConvergePinnedBlocks_NotImportableIsSwallowed(t *testing.T) {
 	c := testutil.GenerateTestCID(t, "converge-not-importable")
-	hash := internal.NewIPFSHash(c)
-	objectKey := []byte(hash.Multihash().B58String())
+	objectKeys := [][]byte{[]byte(internal.NewIPFSHash(c).Multihash().B58String())}
 
 	renter, storage, protoMock := newConvergeMocks(t)
-	renter.EXPECT().SpaceObjectExists(mock.Anything, convergeUserID, internal.ProtocolName, objectKey).
-		Return(false, nil).Times(1)
+	renter.EXPECT().ObjectsExistInSpace(mock.Anything, convergeUserID, internal.ProtocolName, objectKeys).
+		Return([]bool{false}, nil).Times(1)
 	storage.EXPECT().ImportObject(mock.Anything, convergeUserID, protoMock, mock.Anything).
 		Return(core.NewRenterError(core.ErrKeyRenterObjectNotImportable, nil)).Times(1)
 
@@ -136,19 +132,22 @@ func TestConvergePinnedBlocks_NotImportableIsSwallowed(t *testing.T) {
 	}, convergeTestOptions(renter, storage)...)
 }
 
-// TestConvergePinnedBlocks_MixedSpaceStateImportsOnlyMissing verifies the loop
+// TestConvergePinnedBlocks_MixedSpaceStateImportsOnlyMissing verifies the batch
 // skips space members and converges only the missing block.
 func TestConvergePinnedBlocks_MixedSpaceStateImportsOnlyMissing(t *testing.T) {
 	missingCid := testutil.GenerateTestCID(t, "converge-mixed-missing")
 	existingCid := testutil.GenerateTestCID(t, "converge-mixed-existing")
 	missingHash := internal.NewIPFSHash(missingCid)
-	existingKey := []byte(internal.NewIPFSHash(existingCid).Multihash().B58String())
+	cids := []cid.Cid{missingCid, existingCid}
+	objectKeys := [][]byte{
+		[]byte(internal.NewIPFSHash(missingCid).Multihash().B58String()),
+		[]byte(internal.NewIPFSHash(existingCid).Multihash().B58String()),
+	}
 
 	renter, storage, protoMock := newConvergeMocks(t)
-	renter.EXPECT().SpaceObjectExists(mock.Anything, convergeUserID, internal.ProtocolName, existingKey).
-		Return(true, nil).Times(1)
-	renter.EXPECT().SpaceObjectExists(mock.Anything, convergeUserID, internal.ProtocolName, mock.Anything).
-		Return(false, nil).Times(1)
+	// Verdicts parallel objectKeys: missing first (import), existing second (skip).
+	renter.EXPECT().ObjectsExistInSpace(mock.Anything, convergeUserID, internal.ProtocolName, objectKeys).
+		Return([]bool{false, true}, nil).Times(1)
 
 	var imports []convergeImportCall
 	storage.EXPECT().ImportObject(mock.Anything, convergeUserID, protoMock, mock.Anything).
@@ -158,7 +157,7 @@ func TestConvergePinnedBlocks_MixedSpaceStateImportsOnlyMissing(t *testing.T) {
 		}).Times(1)
 
 	coreTesting.RunTestCaseWithDB(t, func(_ coreTesting.TB, ctx coreTesting.TestContext) {
-		require.NoError(t, protocol.ConvergePinnedBlocks(ctx, protoMock, convergeUserID, []cid.Cid{missingCid, existingCid}))
+		require.NoError(t, protocol.ConvergePinnedBlocks(ctx, protoMock, convergeUserID, cids))
 	}, convergeTestOptions(renter, storage)...)
 
 	require.Len(t, imports, 1, "only the missing block must be imported")
