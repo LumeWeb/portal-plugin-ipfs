@@ -53,6 +53,14 @@ func ConvergePinnedBlocks(ctx context.Context, proto core.StorageProtocol, userI
 		return nil
 	}
 
+	if len(exists) != len(objectKeys) {
+		// Verdicts must parallel objectKeys; a mismatch is as unknown as an
+		// error, so skip rather than index out of range or guess.
+		coreCtx.Logger().Warn("space batch probe verdict count mismatch; skipping convergence",
+			zap.Int("expected", len(objectKeys)), zap.Int("got", len(exists)))
+		return nil
+	}
+
 	for i, c := range cids {
 		if exists[i] {
 			continue

@@ -114,6 +114,29 @@ func TestConvergePinnedBlocks_BatchProbeErrorSkipsImport(t *testing.T) {
 	}, convergeTestOptions(renter, storage)...)
 }
 
+// TestConvergePinnedBlocks_BatchProbeMismatchSkipsImport covers the case where
+// ObjectsExistInSpace returns fewer verdicts than objectKeys with no error: a
+// contract violation converge must skip rather than index out of range.
+func TestConvergePinnedBlocks_BatchProbeMismatchSkipsImport(t *testing.T) {
+	missingCid := testutil.GenerateTestCID(t, "converge-mismatch-a")
+	existingCid := testutil.GenerateTestCID(t, "converge-mismatch-b")
+	cids := []cid.Cid{missingCid, existingCid}
+	objectKeys := [][]byte{
+		[]byte(internal.NewIPFSHash(missingCid).Multihash().B58String()),
+		[]byte(internal.NewIPFSHash(existingCid).Multihash().B58String()),
+	}
+
+	renter, storage, protoMock := newConvergeMocks(t)
+	// One verdict for two keys: length mismatch, no error. Converge must skip.
+	renter.EXPECT().ObjectsExistInSpace(mock.Anything, convergeUserID, internal.ProtocolName, objectKeys).
+		Return([]bool{false}, nil).Times(1)
+	// No ImportObject expectation: a mismatched probe must not import or panic.
+
+	coreTesting.RunTestCaseWithDB(t, func(_ coreTesting.TB, ctx coreTesting.TestContext) {
+		require.NoError(t, protocol.ConvergePinnedBlocks(ctx, protoMock, convergeUserID, cids))
+	}, convergeTestOptions(renter, storage)...)
+}
+
 // TestConvergePinnedBlocks_NotImportableIsSwallowed covers case (d): an
 // ErrKeyRenterObjectNotImportable from ImportObject is a benign skip - the
 // helper returns nil and does not panic.
