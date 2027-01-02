@@ -311,6 +311,72 @@ func (_c *MockMetadataStore_BlockSiblings_Call) RunAndReturn(run func(ctx contex
 	return _c
 }
 
+// LocalGraphIncomplete provides a mock function for the type MockMetadataStore
+func (_mock *MockMetadataStore) LocalGraphIncomplete(ctx context.Context, root cid.Cid) (bool, error) {
+	ret := _mock.Called(ctx, root)
+
+	if len(ret) == 0 {
+		panic("no return value specified for LocalGraphIncomplete")
+	}
+
+	var r0 bool
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, cid.Cid) (bool, error)); ok {
+		return returnFunc(ctx, root)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, cid.Cid) bool); ok {
+		r0 = returnFunc(ctx, root)
+	} else {
+		r0 = ret.Get(0).(bool)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, cid.Cid) error); ok {
+		r1 = returnFunc(ctx, root)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// MockMetadataStore_LocalGraphIncomplete_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'LocalGraphIncomplete'
+type MockMetadataStore_LocalGraphIncomplete_Call struct {
+	*mock.Call
+}
+
+// LocalGraphIncomplete is a helper method to define mock.On call
+//   - ctx context.Context
+//   - root cid.Cid
+func (_e *MockMetadataStore_Expecter) LocalGraphIncomplete(ctx any, root any) *MockMetadataStore_LocalGraphIncomplete_Call {
+	return &MockMetadataStore_LocalGraphIncomplete_Call{Call: _e.mock.On("LocalGraphIncomplete", ctx, root)}
+}
+
+func (_c *MockMetadataStore_LocalGraphIncomplete_Call) Run(run func(ctx context.Context, root cid.Cid)) *MockMetadataStore_LocalGraphIncomplete_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 cid.Cid
+		if args[1] != nil {
+			arg1 = args[1].(cid.Cid)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *MockMetadataStore_LocalGraphIncomplete_Call) Return(b bool, err error) *MockMetadataStore_LocalGraphIncomplete_Call {
+	_c.Call.Return(b, err)
+	return _c
+}
+
+func (_c *MockMetadataStore_LocalGraphIncomplete_Call) RunAndReturn(run func(ctx context.Context, root cid.Cid) (bool, error)) *MockMetadataStore_LocalGraphIncomplete_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // MarkBlockReady provides a mock function for the type MockMetadataStore
 func (_mock *MockMetadataStore) MarkBlockReady(c cid.Cid, ready bool) error {
 	ret := _mock.Called(c, ready)

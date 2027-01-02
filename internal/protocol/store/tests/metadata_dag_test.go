@@ -7,12 +7,15 @@ import (
 	"github.com/ipfs/go-cid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	pluginCore "go.lumeweb.com/portal-plugin-ipfs/core"
 	"go.lumeweb.com/portal-plugin-ipfs/internal"
+	"go.lumeweb.com/portal-plugin-ipfs/internal/db"
 	"go.lumeweb.com/portal-plugin-ipfs/internal/protocol"
+	"go.lumeweb.com/portal-plugin-ipfs/internal/protocol/encoding"
 	"go.lumeweb.com/portal-plugin-ipfs/internal/protocol/store"
 	"go.lumeweb.com/portal/core"
 	coreTesting "go.lumeweb.com/portal/core/testing"
-	pluginCore "go.lumeweb.com/portal-plugin-ipfs/core"
+	"gorm.io/datatypes"
 )
 
 // newTestMetadataStore creates a MetadataStore bound to the test protocol.
@@ -333,6 +336,178 @@ func TestMetadataStore_ResolveDAG_NodeOrder(t *testing.T) {
 		assert.Contains(tb, firstOrder, rootBlock.Cid.String())
 		assert.Contains(tb, firstOrder, middleCID.String())
 		assert.Contains(tb, firstOrder, leafCID.String())
+	}, ipfsTestConfig)
+}
+
+// recordDecodedChildren stores the decoded child list for owner the way Pin does
+// for UnixFS nodes, so recorded links can be compared against it.
+func recordDecodedChildren(tb coreTesting.TB, ctx coreTesting.TestContext, owner pluginCore.PinnedBlock, children []cid.Cid) {
+	tb.Helper()
+
+	var block db.IPFSBlock
+	require.NoError(tb, ctx.DB().Where("cid = ?", encoding.NormalizeCid(owner.Cid).Bytes()).First(&block).Error)
+
+	node := db.UnixFSNode{
+		BlockID:  block.ID,
+		Type:     pluginCore.UnixFSTypeDirectory.ToUint8(),
+		ChildCID: datatypes.NewJSONSlice(children),
+	}
+	require.NoError(tb, ctx.DB().Create(&node).Error)
+}
+
+func checkIncomplete(tb coreTesting.TB, ms pluginCore.MetadataStore, root cid.Cid) bool {
+	tb.Helper()
+
+	incomplete, err := ms.LocalGraphIncomplete(context.Background(), root)
+	require.NoError(tb, err)
+	return incomplete
+}
+
+// TestMetadataStore_LocalGraphIncomplete_PendingChild verifies that a linked block
+// without data keeps the graph partial until it is stored.
+func TestMetadataStore_LocalGraphIncomplete_PendingChild(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		ms := newTestMetadataStore(tb, ctx)
+
+		childBlock := createPinnedBlock(tb, ctx, "child data")
+		parentBlock := createPinnedBlock(tb, ctx, "parent data")
+		parentBlock.Links = []cid.Cid{childBlock.Cid}
+
+		require.NoError(tb, ms.Pin(context.Background(), parentBlock))
+		recordDecodedChildren(tb, ctx, parentBlock, []cid.Cid{childBlock.Cid})
+
+		assert.True(tb, checkIncomplete(tb, ms, parentBlock.Cid), "a linked block without data leaves the graph partial")
+
+		require.NoError(tb, ms.Pin(context.Background(), childBlock))
+
+		assert.False(tb, checkIncomplete(tb, ms, parentBlock.Cid), "storing every linked block completes the graph")
+	}, ipfsTestConfig)
+}
+
+// TestMetadataStore_LocalGraphIncomplete_UnpinnedGrandchild verifies that unpinning
+// a grandchild leaves the middle node's recorded children short of its links, which
+// no root-level check would catch.
+func TestMetadataStore_LocalGraphIncomplete_UnpinnedGrandchild(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		ms := newTestMetadataStore(tb, ctx)
+
+		leafBlock := createPinnedBlock(tb, ctx, "leaf data")
+		middleBlock := createPinnedBlock(tb, ctx, "middle data")
+		middleBlock.Links = []cid.Cid{leafBlock.Cid}
+		rootBlock := createPinnedBlock(tb, ctx, "root data")
+		rootBlock.Links = []cid.Cid{middleBlock.Cid}
+
+		pinBlocks(tb, ms, leafBlock, middleBlock, rootBlock)
+		recordDecodedChildren(tb, ctx, middleBlock, []cid.Cid{leafBlock.Cid})
+		recordDecodedChildren(tb, ctx, rootBlock, []cid.Cid{middleBlock.Cid})
+
+		assert.False(tb, checkIncomplete(tb, ms, rootBlock.Cid), "a fully stored and recorded chain is complete")
+
+		require.NoError(tb, ms.Unpin(context.Background(), leafBlock.Cid))
+
+		assert.True(tb, checkIncomplete(tb, ms, rootBlock.Cid), "unpinning the grandchild leaves recorded links short")
+	}, ipfsTestConfig)
+}
+
+// TestMetadataStore_LocalGraphIncomplete_TruncatedRoot verifies that a root left
+// without links after an unpin stays partial, since nothing records what it linked to.
+func TestMetadataStore_LocalGraphIncomplete_TruncatedRoot(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		ms := newTestMetadataStore(tb, ctx)
+
+		childBlock := createPinnedBlock(tb, ctx, "child data")
+		parentBlock := createPinnedBlock(tb, ctx, "parent data")
+		parentBlock.Links = []cid.Cid{childBlock.Cid}
+
+		pinBlocks(tb, ms, childBlock, parentBlock)
+		require.NoError(tb, ms.Unpin(context.Background(), childBlock.Cid))
+
+		assert.True(tb, checkIncomplete(tb, ms, parentBlock.Cid), "a root left without links cannot be checked")
+	}, ipfsTestConfig)
+}
+
+// TestMetadataStore_LocalGraphIncomplete_WrongChildSet verifies that a decoded claim
+// listing different children than the recorded links is partial even at equal counts.
+func TestMetadataStore_LocalGraphIncomplete_WrongChildSet(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		ms := newTestMetadataStore(tb, ctx)
+
+		listedBlock := createPinnedBlock(tb, ctx, "listed data")
+		linkedBlock := createPinnedBlock(tb, ctx, "linked data")
+		parentBlock := createPinnedBlock(tb, ctx, "parent data")
+		parentBlock.Links = []cid.Cid{linkedBlock.Cid}
+
+		pinBlocks(tb, ms, listedBlock, linkedBlock, parentBlock)
+		recordDecodedChildren(tb, ctx, parentBlock, []cid.Cid{listedBlock.Cid})
+
+		assert.True(tb, checkIncomplete(tb, ms, parentBlock.Cid), "a decoded child that is not linked is a gap")
+	}, ipfsTestConfig)
+}
+
+// TestMetadataStore_LocalGraphIncomplete_UnverifiedLinks verifies that links with no
+// decoded record keep the graph partial, because nothing can confirm they are all there.
+func TestMetadataStore_LocalGraphIncomplete_UnverifiedLinks(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		ms := newTestMetadataStore(tb, ctx)
+
+		childBlock := createPinnedBlock(tb, ctx, "child data")
+		parentBlock := createPinnedBlock(tb, ctx, "parent data")
+		parentBlock.Links = []cid.Cid{childBlock.Cid}
+
+		pinBlocks(tb, ms, childBlock, parentBlock)
+
+		assert.True(tb, checkIncomplete(tb, ms, parentBlock.Cid), "links without a decoded record cannot be verified")
+	}, ipfsTestConfig)
+}
+
+// TestMetadataStore_LocalGraphIncomplete_PartialChildList verifies that a decoded claim
+// listing fewer children than the links stays partial, even when every listed child is linked.
+func TestMetadataStore_LocalGraphIncomplete_PartialChildList(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		ms := newTestMetadataStore(tb, ctx)
+
+		listedBlock := createPinnedBlock(tb, ctx, "listed data")
+		missingBlock := createPinnedBlock(tb, ctx, "unlisted data")
+		parentBlock := createPinnedBlock(tb, ctx, "parent data")
+		parentBlock.Links = []cid.Cid{listedBlock.Cid, missingBlock.Cid}
+
+		pinBlocks(tb, ms, listedBlock, missingBlock, parentBlock)
+		recordDecodedChildren(tb, ctx, parentBlock, []cid.Cid{listedBlock.Cid})
+
+		assert.True(tb, checkIncomplete(tb, ms, parentBlock.Cid), "a claim missing a linked child is a gap")
+	}, ipfsTestConfig)
+}
+
+// TestMetadataStore_LocalGraphIncomplete_RecordedChildlessRoot verifies that a root whose
+// record lists no children is complete, so single-block content keeps the local path.
+func TestMetadataStore_LocalGraphIncomplete_RecordedChildlessRoot(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		ms := newTestMetadataStore(tb, ctx)
+
+		rootBlock := createPinnedBlock(tb, ctx, "single block data")
+		pinBlocks(tb, ms, rootBlock)
+		recordDecodedChildren(tb, ctx, rootBlock, nil)
+
+		assert.False(tb, checkIncomplete(tb, ms, rootBlock.Cid), "a recorded childless root can be verified")
+	}, ipfsTestConfig)
+}
+
+// TestMetadataStore_LocalGraphIncomplete_UnverifiableInnerBlock verifies that a non-root
+// block carrying links with no decoded record keeps the graph partial.
+func TestMetadataStore_LocalGraphIncomplete_UnverifiableInnerBlock(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		ms := newTestMetadataStore(tb, ctx)
+
+		leafBlock := createPinnedBlock(tb, ctx, "leaf data")
+		middleBlock := createPinnedBlock(tb, ctx, "middle data")
+		middleBlock.Links = []cid.Cid{leafBlock.Cid}
+		rootBlock := createPinnedBlock(tb, ctx, "root data")
+		rootBlock.Links = []cid.Cid{middleBlock.Cid}
+
+		pinBlocks(tb, ms, leafBlock, middleBlock, rootBlock)
+		recordDecodedChildren(tb, ctx, rootBlock, []cid.Cid{middleBlock.Cid})
+
+		assert.True(tb, checkIncomplete(tb, ms, rootBlock.Cid), "inner links without a decoded record cannot be verified")
 	}, ipfsTestConfig)
 }
 

@@ -1,8 +1,10 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -884,6 +886,143 @@ func (s *MetadataStoreDefault) ResolveDAG(ctx context.Context, rootCID cid.Cid) 
 	}
 
 	return nodes, nil
+}
+
+// LocalGraphIncomplete reports whether local metadata cannot describe the whole DAG
+// rooted at root: a block is unsaved, its links cannot be checked against a decoded
+// record, or its decoded children no longer match its recorded links.
+func (s *MetadataStoreDefault) LocalGraphIncomplete(ctx context.Context, root cid.Cid) (incomplete bool, err error) {
+	ctx, span := core.TraceMethod(ctx, "MetadataStoreDefault.LocalGraphIncomplete")
+	defer core.EndSpanWithErr(span, err)
+
+	root = encoding.NormalizeCid(root)
+
+	// Reachability ignores readiness so placeholders stay visible. Each row carries one
+	// link of a block alongside that block's decoded child list, so the whole graph is
+	// walked once; links nothing decoded can check mean the block is unverifiable.
+	const graphQuery = `WITH RECURSIVE reachable AS (
+			SELECT b.id FROM ipfs_blocks b WHERE b.cid = ?
+
+			UNION
+
+			SELECT child.id
+			FROM reachable r
+			INNER JOIN ipfs_linked_blocks lb ON lb.parent_id = r.id
+			INNER JOIN ipfs_blocks child ON child.id = lb.child_id
+		)
+		SELECT b.id, b.cid, b.ready, u.child_cid, child.cid
+		FROM reachable r
+		INNER JOIN ipfs_blocks b ON b.id = r.id
+		LEFT JOIN ipfs_unixfs_nodes u ON u.block_id = b.id
+		LEFT JOIN ipfs_linked_blocks lb ON lb.parent_id = b.id
+		LEFT JOIN ipfs_blocks child ON child.id = lb.child_id`
+
+	type blockState struct {
+		isRoot    bool
+		ready     bool
+		childCID  []byte
+		recorded  map[string]bool
+		linkCount int
+	}
+
+	states := make(map[uint64]*blockState)
+
+	if err = db.RetryableTransaction(ctx, s.db, func(tx *gorm.DB) *gorm.DB {
+		result := tx.Raw(graphQuery, root.Bytes())
+		if result.Error != nil {
+			_ = tx.AddError(result.Error)
+			return tx
+		}
+
+		scanRows, scanErr := result.Rows()
+		if scanErr != nil {
+			_ = tx.AddError(scanErr)
+			return tx
+		}
+		defer scanRows.Close()
+
+		for scanRows.Next() {
+			var blockID uint64
+			var blockCID []byte
+			var ready bool
+			var childCID []byte
+			var linkedCID []byte
+			if rowErr := scanRows.Scan(&blockID, &blockCID, &ready, &childCID, &linkedCID); rowErr != nil {
+				_ = tx.AddError(rowErr)
+				return tx
+			}
+
+			state := states[blockID]
+			if state == nil {
+				state = &blockState{
+					isRoot:   bytes.Equal(blockCID, root.Bytes()),
+					recorded: make(map[string]bool),
+				}
+				states[blockID] = state
+			}
+
+			state.ready = ready
+			if childCID != nil && state.childCID == nil {
+				state.childCID = childCID
+			}
+
+			if linkedCID != nil {
+				linked, castErr := cid.Cast(linkedCID)
+				if castErr != nil {
+					_ = tx.AddError(fmt.Errorf("failed to parse linked CID: %w", castErr))
+					return tx
+				}
+
+				if !state.recorded[encoding.NormalizeCid(linked).String()] {
+					state.recorded[encoding.NormalizeCid(linked).String()] = true
+					state.linkCount++
+				}
+			}
+		}
+
+		if rowsErr := scanRows.Err(); rowsErr != nil {
+			_ = tx.AddError(rowsErr)
+		}
+		return tx
+	}); err != nil {
+		return false, fmt.Errorf("failed to inspect local graph: %w", err)
+	}
+
+	for _, state := range states {
+		if !state.ready {
+			return true, nil
+		}
+
+		if len(state.childCID) == 0 {
+			// Links with nothing decoded behind them cannot be verified, and neither
+			// can a root left without links or a record saying what it linked to.
+			if state.linkCount > 0 || state.isRoot {
+				return true, nil
+			}
+			continue
+		}
+
+		var children []cid.Cid
+		if jsonErr := json.Unmarshal(state.childCID, &children); jsonErr != nil {
+			return false, fmt.Errorf("failed to decode recorded children: %w", jsonErr)
+		}
+
+		claimed := make(map[string]bool, len(children))
+		for _, child := range children {
+			claimed[encoding.NormalizeCid(child).String()] = true
+		}
+
+		if len(state.recorded) != len(claimed) {
+			return true, nil
+		}
+		for childKey := range claimed {
+			if !state.recorded[childKey] {
+				return true, nil
+			}
+		}
+	}
+
+	return false, nil
 }
 
 func (s *MetadataStoreDefault) ProcessMissingUnixFSNames(ctx context.Context, cids []cid.Cid) error {

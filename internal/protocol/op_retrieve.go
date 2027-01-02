@@ -13,6 +13,7 @@ import (
 	pluginConfig "go.lumeweb.com/portal-plugin-ipfs/internal/config"
 	pc "go.lumeweb.com/portal-plugin-ipfs/internal/protocol/context"
 	"go.lumeweb.com/portal-plugin-ipfs/internal/protocol/dag"
+	"go.lumeweb.com/portal-plugin-ipfs/internal/protocol/encoding"
 	"go.lumeweb.com/portal-plugin-ipfs/internal/protocol/store"
 	"go.lumeweb.com/portal-plugin-ipfs/internal/quota"
 	quotaCore "go.lumeweb.com/portal-plugin-quota/core"
@@ -62,9 +63,7 @@ func (h *RetrieveOperationHandler) Execute(ctx context.Context, req *models.Requ
 	checkResults := &quota.QuotaCheckResults{}
 	reservations := make(map[cid.Cid]*quota.BlockReservations)
 
-	// Portal's own metadata already describes a stored graph, so retrieving it
-	// needs no per-block network fetch.
-	dagResult, localErr := resolveLocalDAG(h.Context(), proto.GetMetadataStore(), c)
+	dagResult, localErr := resolveLocalDAG(h.Context(), metadataStore, c)
 	if localErr != nil {
 		h.Logger().Warn("Local DAG resolution failed; walking the network instead", zap.Error(localErr))
 	}
@@ -442,6 +441,24 @@ func collectDAGCids(
 // nil result when portal does not hold that graph so the caller walks the
 // network. Sizes are those recorded when each block was stored.
 func resolveLocalDAG(ctx context.Context, metadataStore pluginCore.MetadataStore, root cid.Cid) (*DAGCollectResult, error) {
+	if metadataStore == nil {
+		return nil, nil
+	}
+
+	// Stored CIDs are always V1, so an unnormalized lookup could miss a graph
+	// portal already holds.
+	root = encoding.NormalizeCid(root)
+
+	// ResolveDAG hides blocks registered without data and Unpin removes link rows
+	// while a parent stays ready, so either gap means the local graph is partial.
+	incomplete, err := metadataStore.LocalGraphIncomplete(ctx, root)
+	if err != nil {
+		return nil, fmt.Errorf("failed to check local DAG completeness: %w", err)
+	}
+	if incomplete {
+		return nil, nil
+	}
+
 	nodes, err := metadataStore.ResolveDAG(ctx, root)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve DAG locally: %w", err)
