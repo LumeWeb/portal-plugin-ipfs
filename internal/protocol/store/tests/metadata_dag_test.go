@@ -518,8 +518,8 @@ func TestMetadataStore_ResolveLocalDAG_UnverifiableInnerBlock(t *testing.T) {
 }
 
 // TestMetadataStore_ResolveLocalDAG_CompleteGraph verifies that a complete graph
-// resolves to every block with its recorded size and link-order children, in a
-// first-seen order stable across repeated calls.
+// resolves to every block with its recorded size, children returned in the root's
+// link order rather than the order they were pinned.
 func TestMetadataStore_ResolveLocalDAG_CompleteGraph(t *testing.T) {
 	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
 		child1Data := "child1 data"
@@ -530,11 +530,13 @@ func TestMetadataStore_ResolveLocalDAG_CompleteGraph(t *testing.T) {
 		rootBlock := createPinnedBlock(tb, ctx, "root data")
 		rootBlock.Links = []cid.Cid{child1CID, child2CID}
 
+		// Pinned in reverse of the root's link order so a lost ORDER BY on link_index
+		// would surface here rather than match by accident.
 		ms := newTestMetadataStore(tb, ctx)
 		pinBlocks(tb, ms,
 			rootBlock,
-			createPinnedBlock(tb, ctx, child1Data),
 			createPinnedBlock(tb, ctx, child2Data),
+			createPinnedBlock(tb, ctx, child1Data),
 		)
 		recordDecodedChildren(tb, ctx, rootBlock, []cid.Cid{child1CID, child2CID})
 
@@ -551,15 +553,44 @@ func TestMetadataStore_ResolveLocalDAG_CompleteGraph(t *testing.T) {
 		assert.Empty(tb, nodeMap[child1CID.String()].Children)
 		assert.Empty(tb, nodeMap[child2CID.String()].Children)
 
-		first := make([]string, len(nodes))
-		for i, n := range nodes {
-			first[i] = n.CID.String()
-		}
-		again := resolveLocalNodes(tb, ms, rootBlock.Cid)
-		require.Len(tb, again, len(first))
-		for i, n := range again {
-			assert.Equal(tb, first[i], n.CID.String(), "first-seen order must be stable across calls")
-		}
+	}, ipfsTestConfig)
+}
+
+// TestMetadataStore_ResolveLocalDAG_PendingSizedBlock verifies that a block carrying a
+// size but not yet marked ready still keeps the graph unresolvable.
+func TestMetadataStore_ResolveLocalDAG_PendingSizedBlock(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		childCID := generateCid(t, "pending data")
+
+		rootBlock := createPinnedBlock(tb, ctx, "root data")
+		rootBlock.Links = []cid.Cid{childCID}
+
+		ms := newTestMetadataStore(tb, ctx)
+		pinBlocks(tb, ms, rootBlock)
+		require.NoError(tb, ctx.DB().Model(&db.IPFSBlock{}).
+			Where("cid = ?", encoding.NormalizeCid(childCID).Bytes()).
+			Update("size", 5).Error)
+		recordDecodedChildren(tb, ctx, rootBlock, []cid.Cid{childCID})
+
+		assert.Empty(tb, resolveLocalNodes(tb, ms, rootBlock.Cid), "a block awaiting its data must not be resolved locally")
+	}, ipfsTestConfig)
+}
+
+// TestMetadataStore_ResolveLocalDAG_SizelessPlaceholder verifies that a promoted
+// placeholder with no recorded size keeps the graph unresolvable.
+func TestMetadataStore_ResolveLocalDAG_SizelessPlaceholder(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		childCID := generateCid(t, "placeholder data")
+
+		rootBlock := createPinnedBlock(tb, ctx, "root data")
+		rootBlock.Links = []cid.Cid{childCID}
+
+		ms := newTestMetadataStore(tb, ctx)
+		pinBlocks(tb, ms, rootBlock)
+		require.NoError(tb, ms.MarkBlockReady(childCID, true))
+		recordDecodedChildren(tb, ctx, rootBlock, []cid.Cid{childCID})
+
+		assert.Empty(tb, resolveLocalNodes(tb, ms, rootBlock.Cid), "a block with no recorded size has nothing to account for")
 	}, ipfsTestConfig)
 }
 

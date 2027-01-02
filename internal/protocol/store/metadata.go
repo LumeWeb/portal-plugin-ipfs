@@ -889,8 +889,8 @@ func (s *MetadataStoreDefault) ResolveDAG(ctx context.Context, rootCID cid.Cid) 
 }
 
 // ResolveLocalDAG returns the DAG rooted at root when local metadata describes it
-// completely, or nil when a block is unsaved, its links cannot be checked against a
-// decoded record, a root has no record, or children no longer match those links.
+// completely, or nil when a block is unsaved or sizeless, its links cannot be checked
+// against a decoded record, or its children no longer match those links.
 func (s *MetadataStoreDefault) ResolveLocalDAG(ctx context.Context, root cid.Cid) (nodes []core.DAGBlockNode, err error) {
 	ctx, span := core.TraceMethod(ctx, "MetadataStoreDefault.ResolveLocalDAG")
 	defer core.EndSpanWithErr(span, err)
@@ -932,6 +932,11 @@ func (s *MetadataStoreDefault) ResolveLocalDAG(ctx context.Context, root cid.Cid
 	var orderedIDs []uint64
 
 	if err = db.RetryableTransaction(ctx, s.db, func(tx *gorm.DB) *gorm.DB {
+		// A retry re-runs this closure, so accumulators must start empty or the
+		// abandoned attempt's rows would survive into the committed snapshot.
+		states = make(map[uint64]*blockState)
+		orderedIDs = nil
+
 		result := tx.Raw(localGraphQuery, root.Bytes())
 		if result.Error != nil {
 			_ = tx.AddError(fmt.Errorf("failed to query local graph: %w", result.Error))
@@ -1005,6 +1010,12 @@ func (s *MetadataStoreDefault) ResolveLocalDAG(ctx context.Context, root cid.Cid
 		state := states[id]
 
 		if !state.ready {
+			return nil, nil
+		}
+
+		if state.size == 0 {
+			// Placeholders are inserted without a size and MarkBlockReady updates only
+			// the ready column, so such a block has no bytes to reserve or account for.
 			return nil, nil
 		}
 
