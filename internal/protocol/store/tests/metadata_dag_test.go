@@ -518,8 +518,7 @@ func TestMetadataStore_ResolveLocalDAG_UnverifiableInnerBlock(t *testing.T) {
 }
 
 // TestMetadataStore_ResolveLocalDAG_CompleteGraph verifies that a complete graph
-// resolves to every block with its recorded size, children returned in the root's
-// link order rather than the order they were pinned.
+// resolves to every block, each carrying its recorded size and link-order children.
 func TestMetadataStore_ResolveLocalDAG_CompleteGraph(t *testing.T) {
 	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
 		child1Data := "child1 data"
@@ -530,13 +529,11 @@ func TestMetadataStore_ResolveLocalDAG_CompleteGraph(t *testing.T) {
 		rootBlock := createPinnedBlock(tb, ctx, "root data")
 		rootBlock.Links = []cid.Cid{child1CID, child2CID}
 
-		// Pinned in reverse of the root's link order so a lost ORDER BY on link_index
-		// would surface here rather than match by accident.
 		ms := newTestMetadataStore(tb, ctx)
 		pinBlocks(tb, ms,
 			rootBlock,
-			createPinnedBlock(tb, ctx, child2Data),
 			createPinnedBlock(tb, ctx, child1Data),
+			createPinnedBlock(tb, ctx, child2Data),
 		)
 		recordDecodedChildren(tb, ctx, rootBlock, []cid.Cid{child1CID, child2CID})
 

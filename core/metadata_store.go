@@ -33,7 +33,7 @@ type MetadataStore interface {
 
 	// ResolveLocalDAG returns the DAG rooted at root when local metadata describes it
 	// completely, or nil when a block is unsaved or sizeless, its links cannot be checked
-	// against a decoded record, or its children no longer match those links.
+	// against a decoded record, a root has no record, or children mismatch their links.
 	ResolveLocalDAG(ctx context.Context, root cid.Cid) ([]core.DAGBlockNode, error)
 }
 
