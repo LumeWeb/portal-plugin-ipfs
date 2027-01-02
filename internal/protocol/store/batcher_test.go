@@ -4,11 +4,11 @@ import (
 	"context"
 	"testing"
 
-	pluginCore "go.lumeweb.com/portal-plugin-ipfs/core"
 	"github.com/ipfs/go-cid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	pluginCore "go.lumeweb.com/portal-plugin-ipfs/core"
 	"go.lumeweb.com/portal/core"
 	"go.uber.org/zap"
 )
@@ -28,24 +28,27 @@ func (m *mockBatchStore) Pin(ctx context.Context, b pluginCore.PinnedBlock) erro
 	return args.Error(0)
 }
 
-func (m *mockBatchStore) BlockExists(ctx context.Context, c cid.Cid) error        { return nil }
+func (m *mockBatchStore) BlockExists(ctx context.Context, c cid.Cid) error { return nil }
 func (m *mockBatchStore) BlockSiblings(ctx context.Context, c cid.Cid, max int) ([]cid.Cid, error) {
 	return nil, nil
 }
 func (m *mockBatchStore) BlockChildren(ctx context.Context, c cid.Cid, max *int) ([]cid.Cid, error) {
 	return nil, nil
 }
-func (m *mockBatchStore) Unpin(ctx context.Context, c cid.Cid) error                 { return nil }
+func (m *mockBatchStore) Unpin(ctx context.Context, c cid.Cid) error { return nil }
 func (m *mockBatchStore) Pinned(ctx context.Context, offset, limit int) ([]cid.Cid, error) {
 	return nil, nil
 }
-func (m *mockBatchStore) Size(ctx context.Context, c cid.Cid) (uint64, error)        { return 0, nil }
+func (m *mockBatchStore) Size(ctx context.Context, c cid.Cid) (uint64, error) { return 0, nil }
 func (m *mockBatchStore) ProcessMissingUnixFSNames(ctx context.Context, cids []cid.Cid) error {
 	return nil
 }
 func (m *mockBatchStore) UpdateUnixFSMetadata(c cid.Cid, metadata any) error { return nil }
-func (m *mockBatchStore) MarkBlockReady(c cid.Cid, ready bool) error        { return nil }
+func (m *mockBatchStore) MarkBlockReady(c cid.Cid, ready bool) error         { return nil }
 func (m *mockBatchStore) ResolveDAG(ctx context.Context, rootCID cid.Cid) ([]core.DAGBlockNode, error) {
+	return nil, nil
+}
+func (m *mockBatchStore) ResolveLocalDAG(ctx context.Context, root cid.Cid) ([]core.DAGBlockNode, error) {
 	return nil, nil
 }
 

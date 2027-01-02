@@ -1,8 +1,10 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -881,6 +883,183 @@ func (s *MetadataStoreDefault) ResolveDAG(ctx context.Context, rootCID cid.Cid) 
 			blk.Children = children
 		}
 		nodes = append(nodes, blk)
+	}
+
+	return nodes, nil
+}
+
+// ResolveLocalDAG returns the DAG rooted at root when local metadata describes it
+// completely, or nil when a block is unsaved or sizeless, its links cannot be checked
+// against a decoded record, a root has no record, or children mismatch their links.
+func (s *MetadataStoreDefault) ResolveLocalDAG(ctx context.Context, root cid.Cid) (nodes []core.DAGBlockNode, err error) {
+	ctx, span := core.TraceMethod(ctx, "MetadataStoreDefault.ResolveLocalDAG")
+	defer core.EndSpanWithErr(span, err)
+
+	root = encoding.NormalizeCid(root)
+
+	// Reachability ignores readiness so unsaved placeholders stay visible; UNION (not
+	// UNION ALL) dedupes by block id so a cycle cannot recurse forever. ORDER BY makes
+	// the first-seen order deterministic for callers asserting node ordering.
+	const localGraphQuery = `WITH RECURSIVE reachable AS (
+			SELECT b.id FROM ipfs_blocks b WHERE b.cid = ?
+
+			UNION
+
+			SELECT child.id
+			FROM reachable r
+			INNER JOIN ipfs_linked_blocks lb ON lb.parent_id = r.id
+			INNER JOIN ipfs_blocks child ON child.id = lb.child_id
+		)
+		SELECT b.id, b.cid, b.size, b.ready, u.child_cid, child.cid
+		FROM reachable r
+		INNER JOIN ipfs_blocks b ON b.id = r.id
+		LEFT JOIN ipfs_unixfs_nodes u ON u.block_id = b.id
+		LEFT JOIN ipfs_linked_blocks lb ON lb.parent_id = b.id
+		LEFT JOIN ipfs_blocks child ON child.id = lb.child_id
+		ORDER BY b.id, lb.link_index`
+
+	type blockState struct {
+		nodeCID    cid.Cid
+		size       uint64
+		isRoot     bool
+		ready      bool
+		childCID   []byte // decoded child list from ipfs_unixfs_nodes; nil with no record
+		recorded   map[string]cid.Cid
+		childOrder []string
+	}
+
+	states := make(map[uint64]*blockState)
+	var orderedIDs []uint64
+
+	if err = db.RetryableTransaction(ctx, s.db, func(tx *gorm.DB) *gorm.DB {
+		// A retry re-runs this closure, so accumulators must start empty or the
+		// abandoned attempt's rows would survive into the committed snapshot.
+		states = make(map[uint64]*blockState)
+		orderedIDs = nil
+
+		result := tx.Raw(localGraphQuery, root.Bytes())
+		if result.Error != nil {
+			_ = tx.AddError(fmt.Errorf("failed to query local graph: %w", result.Error))
+			return tx
+		}
+
+		rows, rowsErr := result.Rows()
+		if rowsErr != nil {
+			_ = tx.AddError(rowsErr)
+			return tx
+		}
+		defer rows.Close()
+
+		for rows.Next() {
+			var blockID uint64
+			var blockCID []byte
+			var size uint64
+			var ready bool
+			var childCID []byte
+			var linkedCID []byte
+			if rowErr := rows.Scan(&blockID, &blockCID, &size, &ready, &childCID, &linkedCID); rowErr != nil {
+				_ = tx.AddError(fmt.Errorf("failed to scan local graph row: %w", rowErr))
+				return tx
+			}
+
+			state := states[blockID]
+			if state == nil {
+				nodeCID, castErr := cid.Cast(blockCID)
+				if castErr != nil {
+					_ = tx.AddError(fmt.Errorf("failed to cast block CID: %w", castErr))
+					return tx
+				}
+				state = &blockState{
+					nodeCID:  nodeCID,
+					size:     size,
+					isRoot:   bytes.Equal(blockCID, root.Bytes()),
+					recorded: make(map[string]cid.Cid),
+				}
+				states[blockID] = state
+				orderedIDs = append(orderedIDs, blockID)
+			}
+
+			state.ready = ready
+			if childCID != nil && state.childCID == nil {
+				state.childCID = childCID
+			}
+
+			if linkedCID != nil {
+				linked, castErr := cid.Cast(linkedCID)
+				if castErr != nil {
+					_ = tx.AddError(fmt.Errorf("failed to cast linked CID: %w", castErr))
+					return tx
+				}
+				key := encoding.NormalizeCid(linked).String()
+				if _, dup := state.recorded[key]; !dup {
+					state.recorded[key] = linked
+					state.childOrder = append(state.childOrder, key)
+				}
+			}
+		}
+
+		if rowsErr := rows.Err(); rowsErr != nil {
+			_ = tx.AddError(rowsErr)
+		}
+		return tx
+	}); err != nil {
+		return nil, fmt.Errorf("failed to resolve local DAG: %w", err)
+	}
+
+	for _, id := range orderedIDs {
+		state := states[id]
+
+		if !state.ready {
+			return nil, nil
+		}
+
+		if state.size == 0 {
+			// Placeholders are inserted without a size and MarkBlockReady updates only
+			// the ready column, so such a block has no bytes to reserve or account for.
+			return nil, nil
+		}
+
+		if len(state.childCID) == 0 {
+			// Links with no decoded record behind them cannot be verified, and a root
+			// without links or a record has nothing to check it against.
+			if len(state.recorded) > 0 || state.isRoot {
+				return nil, nil
+			}
+			continue
+		}
+
+		var declared []cid.Cid
+		if jsonErr := json.Unmarshal(state.childCID, &declared); jsonErr != nil {
+			return nil, fmt.Errorf("failed to decode recorded children: %w", jsonErr)
+		}
+
+		claimed := make(map[string]bool, len(declared))
+		for _, child := range declared {
+			claimed[encoding.NormalizeCid(child).String()] = true
+		}
+
+		if len(claimed) != len(state.recorded) {
+			return nil, nil
+		}
+		for childKey := range claimed {
+			if _, ok := state.recorded[childKey]; !ok {
+				return nil, nil
+			}
+		}
+	}
+
+	nodes = make([]core.DAGBlockNode, 0, len(orderedIDs))
+	for _, id := range orderedIDs {
+		state := states[id]
+		children := make([]cid.Cid, 0, len(state.childOrder))
+		for _, key := range state.childOrder {
+			children = append(children, state.recorded[key])
+		}
+		nodes = append(nodes, core.DAGBlockNode{
+			CID:      state.nodeCID,
+			Size:     state.size,
+			Children: children,
+		})
 	}
 
 	return nodes, nil

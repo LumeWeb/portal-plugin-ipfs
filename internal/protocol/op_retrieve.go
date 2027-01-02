@@ -13,6 +13,7 @@ import (
 	pluginConfig "go.lumeweb.com/portal-plugin-ipfs/internal/config"
 	pc "go.lumeweb.com/portal-plugin-ipfs/internal/protocol/context"
 	"go.lumeweb.com/portal-plugin-ipfs/internal/protocol/dag"
+	"go.lumeweb.com/portal-plugin-ipfs/internal/protocol/encoding"
 	"go.lumeweb.com/portal-plugin-ipfs/internal/protocol/store"
 	"go.lumeweb.com/portal-plugin-ipfs/internal/quota"
 	quotaCore "go.lumeweb.com/portal-plugin-quota/core"
@@ -62,12 +63,16 @@ func (h *RetrieveOperationHandler) Execute(ctx context.Context, req *models.Requ
 	checkResults := &quota.QuotaCheckResults{}
 	reservations := make(map[cid.Cid]*quota.BlockReservations)
 
-	// ==== VIRTUAL DISCOVERY PHASE ====
-	// Collect DAG CIDs and sizes virtually (no storage, no quota checking)
-	// This provides metadata for quota calculations before committing
-	dagResult, err := collectDAGCids(h.Context(), proto, c, true, lo.FromPtrOr(req.UserID, 0))
-	if err != nil {
-		return fmt.Errorf("failed to collect DAG CIDs virtually: %w", err)
+	dagResult, localErr := resolveLocalDAG(h.Context(), metadataStore, c)
+	if localErr != nil {
+		h.Logger().Warn("Local DAG resolution failed; walking the network instead", zap.Error(localErr))
+	}
+
+	if dagResult == nil {
+		dagResult, err = collectDAGCids(h.Context(), proto, c, true, lo.FromPtrOr(req.UserID, 0))
+		if err != nil {
+			return fmt.Errorf("failed to collect DAG CIDs virtually: %w", err)
+		}
 	}
 
 	h.setProgressOrWarn(tracker, 30)
@@ -430,4 +435,51 @@ func collectDAGCids(
 		TotalSize: totalSize,
 		CIDSizes:  cidSizes,
 	}, err
+}
+
+// resolveLocalDAG returns the DAG rooted at root from local metadata only, or nil
+// when portal does not hold that graph completely so the caller walks the network.
+// Sizes are those recorded when each block was stored.
+func resolveLocalDAG(ctx context.Context, metadataStore pluginCore.MetadataStore, root cid.Cid) (*DAGCollectResult, error) {
+	if metadataStore == nil {
+		return nil, nil
+	}
+
+	// Stored CIDs are always V1, so an unnormalized lookup could miss a graph
+	// portal already holds.
+	root = encoding.NormalizeCid(root)
+
+	// The completeness gate and the resolve it authorizes must read one snapshot.
+	// Splitting them lets a concurrent Unpin pass the gate and truncate the list.
+	nodes, err := metadataStore.ResolveLocalDAG(ctx, root)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve local DAG: %w", err)
+	}
+	if len(nodes) == 0 {
+		return nil, nil
+	}
+
+	holdsRoot := false
+	cids := make([]cid.Cid, 0, len(nodes))
+	cidSizes := make(map[cid.Cid]uint64, len(nodes))
+	var totalSize uint64
+
+	for _, node := range nodes {
+		if node.CID.Equals(root) {
+			holdsRoot = true
+		}
+		cids = append(cids, node.CID)
+		cidSizes[node.CID] = node.Size
+		totalSize += node.Size
+	}
+
+	if !holdsRoot {
+		return nil, nil
+	}
+
+	return &DAGCollectResult{
+		Cids:      cids,
+		TotalSize: totalSize,
+		CIDSizes:  cidSizes,
+	}, nil
 }

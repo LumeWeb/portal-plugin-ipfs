@@ -30,6 +30,11 @@ type MetadataStore interface {
 	// recursive SQL query. Returns all blocks in the DAG with their sizes and
 	// ordered parent→child link relationships.
 	ResolveDAG(ctx context.Context, rootCID cid.Cid) ([]core.DAGBlockNode, error)
+
+	// ResolveLocalDAG returns the DAG rooted at root when local metadata describes it
+	// completely, or nil when a block is unsaved or sizeless, its links cannot be checked
+	// against a decoded record, a root has no record, or children mismatch their links.
+	ResolveLocalDAG(ctx context.Context, root cid.Cid) ([]core.DAGBlockNode, error)
 }
 
 type PinnedBlock struct {

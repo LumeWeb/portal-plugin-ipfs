@@ -7,12 +7,15 @@ import (
 	"github.com/ipfs/go-cid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	pluginCore "go.lumeweb.com/portal-plugin-ipfs/core"
 	"go.lumeweb.com/portal-plugin-ipfs/internal"
+	"go.lumeweb.com/portal-plugin-ipfs/internal/db"
 	"go.lumeweb.com/portal-plugin-ipfs/internal/protocol"
+	"go.lumeweb.com/portal-plugin-ipfs/internal/protocol/encoding"
 	"go.lumeweb.com/portal-plugin-ipfs/internal/protocol/store"
 	"go.lumeweb.com/portal/core"
 	coreTesting "go.lumeweb.com/portal/core/testing"
-	pluginCore "go.lumeweb.com/portal-plugin-ipfs/core"
+	"gorm.io/datatypes"
 )
 
 // newTestMetadataStore creates a MetadataStore bound to the test protocol.
@@ -333,6 +336,258 @@ func TestMetadataStore_ResolveDAG_NodeOrder(t *testing.T) {
 		assert.Contains(tb, firstOrder, rootBlock.Cid.String())
 		assert.Contains(tb, firstOrder, middleCID.String())
 		assert.Contains(tb, firstOrder, leafCID.String())
+	}, ipfsTestConfig)
+}
+
+// recordDecodedChildren stores the decoded child list for owner the way Pin does
+// for UnixFS nodes, so recorded links can be compared against it.
+func recordDecodedChildren(tb coreTesting.TB, ctx coreTesting.TestContext, owner pluginCore.PinnedBlock, children []cid.Cid) {
+	tb.Helper()
+
+	var block db.IPFSBlock
+	require.NoError(tb, ctx.DB().Where("cid = ?", encoding.NormalizeCid(owner.Cid).Bytes()).First(&block).Error)
+
+	node := db.UnixFSNode{
+		BlockID:  block.ID,
+		Type:     pluginCore.UnixFSTypeDirectory.ToUint8(),
+		ChildCID: datatypes.NewJSONSlice(children),
+	}
+	require.NoError(tb, ctx.DB().Create(&node).Error)
+}
+
+// An empty node slice is ResolveLocalDAG's contract for "local metadata cannot
+// describe this graph completely", so callers assert emptiness rather than nil.
+func resolveLocalNodes(tb coreTesting.TB, ms pluginCore.MetadataStore, root cid.Cid) []core.DAGBlockNode {
+	tb.Helper()
+
+	nodes, err := ms.ResolveLocalDAG(context.Background(), root)
+	require.NoError(tb, err)
+	return nodes
+}
+
+// TestMetadataStore_ResolveLocalDAG_PendingChild verifies that a linked block
+// without data keeps the graph incomplete until it is stored.
+func TestMetadataStore_ResolveLocalDAG_PendingChild(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		ms := newTestMetadataStore(tb, ctx)
+
+		childBlock := createPinnedBlock(tb, ctx, "child data")
+		parentBlock := createPinnedBlock(tb, ctx, "parent data")
+		parentBlock.Links = []cid.Cid{childBlock.Cid}
+
+		require.NoError(tb, ms.Pin(context.Background(), parentBlock))
+		recordDecodedChildren(tb, ctx, parentBlock, []cid.Cid{childBlock.Cid})
+
+		assert.Empty(tb, resolveLocalNodes(tb, ms, parentBlock.Cid), "a linked block without data leaves the graph incomplete")
+
+		require.NoError(tb, ms.Pin(context.Background(), childBlock))
+
+		assert.NotEmpty(tb, resolveLocalNodes(tb, ms, parentBlock.Cid), "storing every linked block completes the graph")
+	}, ipfsTestConfig)
+}
+
+// TestMetadataStore_ResolveLocalDAG_UnpinnedGrandchild verifies that unpinning
+// a grandchild leaves the middle node's recorded children short of its links,
+// which no root-level check would catch.
+func TestMetadataStore_ResolveLocalDAG_UnpinnedGrandchild(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		ms := newTestMetadataStore(tb, ctx)
+
+		leafBlock := createPinnedBlock(tb, ctx, "leaf data")
+		middleBlock := createPinnedBlock(tb, ctx, "middle data")
+		middleBlock.Links = []cid.Cid{leafBlock.Cid}
+		rootBlock := createPinnedBlock(tb, ctx, "root data")
+		rootBlock.Links = []cid.Cid{middleBlock.Cid}
+
+		pinBlocks(tb, ms, leafBlock, middleBlock, rootBlock)
+		recordDecodedChildren(tb, ctx, middleBlock, []cid.Cid{leafBlock.Cid})
+		recordDecodedChildren(tb, ctx, rootBlock, []cid.Cid{middleBlock.Cid})
+
+		assert.NotEmpty(tb, resolveLocalNodes(tb, ms, rootBlock.Cid), "a fully stored and recorded chain is complete")
+
+		require.NoError(tb, ms.Unpin(context.Background(), leafBlock.Cid))
+
+		assert.Empty(tb, resolveLocalNodes(tb, ms, rootBlock.Cid), "unpinning the grandchild leaves recorded links short")
+	}, ipfsTestConfig)
+}
+
+// TestMetadataStore_ResolveLocalDAG_TruncatedRoot verifies that a root left
+// without links after an unpin stays incomplete, since nothing records what it
+// linked to.
+func TestMetadataStore_ResolveLocalDAG_TruncatedRoot(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		ms := newTestMetadataStore(tb, ctx)
+
+		childBlock := createPinnedBlock(tb, ctx, "child data")
+		parentBlock := createPinnedBlock(tb, ctx, "parent data")
+		parentBlock.Links = []cid.Cid{childBlock.Cid}
+
+		pinBlocks(tb, ms, childBlock, parentBlock)
+		require.NoError(tb, ms.Unpin(context.Background(), childBlock.Cid))
+
+		assert.Empty(tb, resolveLocalNodes(tb, ms, parentBlock.Cid), "a root left without links cannot be checked")
+	}, ipfsTestConfig)
+}
+
+// TestMetadataStore_ResolveLocalDAG_WrongChildSet verifies that a decoded claim
+// listing different children than the recorded links is incomplete even at equal
+// counts.
+func TestMetadataStore_ResolveLocalDAG_WrongChildSet(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		ms := newTestMetadataStore(tb, ctx)
+
+		listedBlock := createPinnedBlock(tb, ctx, "listed data")
+		linkedBlock := createPinnedBlock(tb, ctx, "linked data")
+		parentBlock := createPinnedBlock(tb, ctx, "parent data")
+		parentBlock.Links = []cid.Cid{linkedBlock.Cid}
+
+		pinBlocks(tb, ms, listedBlock, linkedBlock, parentBlock)
+		recordDecodedChildren(tb, ctx, parentBlock, []cid.Cid{listedBlock.Cid})
+
+		assert.Empty(tb, resolveLocalNodes(tb, ms, parentBlock.Cid), "a decoded child that is not linked is a gap")
+	}, ipfsTestConfig)
+}
+
+// TestMetadataStore_ResolveLocalDAG_UnverifiedLinks verifies that links with no
+// decoded record keep the graph incomplete, because nothing can confirm they are
+// all there.
+func TestMetadataStore_ResolveLocalDAG_UnverifiedLinks(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		ms := newTestMetadataStore(tb, ctx)
+
+		childBlock := createPinnedBlock(tb, ctx, "child data")
+		parentBlock := createPinnedBlock(tb, ctx, "parent data")
+		parentBlock.Links = []cid.Cid{childBlock.Cid}
+
+		pinBlocks(tb, ms, childBlock, parentBlock)
+
+		assert.Empty(tb, resolveLocalNodes(tb, ms, parentBlock.Cid), "links without a decoded record cannot be verified")
+	}, ipfsTestConfig)
+}
+
+// TestMetadataStore_ResolveLocalDAG_PartialChildList verifies that a decoded claim
+// listing fewer children than the links stays incomplete, even when every listed
+// child is linked.
+func TestMetadataStore_ResolveLocalDAG_PartialChildList(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		ms := newTestMetadataStore(tb, ctx)
+
+		listedBlock := createPinnedBlock(tb, ctx, "listed data")
+		missingBlock := createPinnedBlock(tb, ctx, "unlisted data")
+		parentBlock := createPinnedBlock(tb, ctx, "parent data")
+		parentBlock.Links = []cid.Cid{listedBlock.Cid, missingBlock.Cid}
+
+		pinBlocks(tb, ms, listedBlock, missingBlock, parentBlock)
+		recordDecodedChildren(tb, ctx, parentBlock, []cid.Cid{listedBlock.Cid})
+
+		assert.Empty(tb, resolveLocalNodes(tb, ms, parentBlock.Cid), "a claim missing a linked child is a gap")
+	}, ipfsTestConfig)
+}
+
+// TestMetadataStore_ResolveLocalDAG_RecordedChildlessRoot verifies that a root whose
+// record lists no children is complete, so single-block content keeps the local path.
+func TestMetadataStore_ResolveLocalDAG_RecordedChildlessRoot(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		ms := newTestMetadataStore(tb, ctx)
+
+		rootBlock := createPinnedBlock(tb, ctx, "single block data")
+		pinBlocks(tb, ms, rootBlock)
+		recordDecodedChildren(tb, ctx, rootBlock, nil)
+
+		assert.NotEmpty(tb, resolveLocalNodes(tb, ms, rootBlock.Cid), "a recorded childless root can be verified")
+	}, ipfsTestConfig)
+}
+
+// TestMetadataStore_ResolveLocalDAG_UnverifiableInnerBlock verifies that a non-root
+// block carrying links with no decoded record keeps the graph incomplete.
+func TestMetadataStore_ResolveLocalDAG_UnverifiableInnerBlock(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		ms := newTestMetadataStore(tb, ctx)
+
+		leafBlock := createPinnedBlock(tb, ctx, "leaf data")
+		middleBlock := createPinnedBlock(tb, ctx, "middle data")
+		middleBlock.Links = []cid.Cid{leafBlock.Cid}
+		rootBlock := createPinnedBlock(tb, ctx, "root data")
+		rootBlock.Links = []cid.Cid{middleBlock.Cid}
+
+		pinBlocks(tb, ms, leafBlock, middleBlock, rootBlock)
+		recordDecodedChildren(tb, ctx, rootBlock, []cid.Cid{middleBlock.Cid})
+
+		assert.Empty(tb, resolveLocalNodes(tb, ms, rootBlock.Cid), "inner links without a decoded record cannot be verified")
+	}, ipfsTestConfig)
+}
+
+// TestMetadataStore_ResolveLocalDAG_CompleteGraph verifies that a complete graph
+// resolves to every block, each carrying its recorded size and link-order children.
+func TestMetadataStore_ResolveLocalDAG_CompleteGraph(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		child1Data := "child1 data"
+		child2Data := "child2 data"
+		child1CID := generateCid(t, child1Data)
+		child2CID := generateCid(t, child2Data)
+
+		rootBlock := createPinnedBlock(tb, ctx, "root data")
+		rootBlock.Links = []cid.Cid{child1CID, child2CID}
+
+		ms := newTestMetadataStore(tb, ctx)
+		pinBlocks(tb, ms,
+			rootBlock,
+			createPinnedBlock(tb, ctx, child1Data),
+			createPinnedBlock(tb, ctx, child2Data),
+		)
+		recordDecodedChildren(tb, ctx, rootBlock, []cid.Cid{child1CID, child2CID})
+
+		nodes := resolveLocalNodes(tb, ms, rootBlock.Cid)
+		require.Len(tb, nodes, 3, "root plus both children should resolve")
+
+		nodeMap := nodesToMap(nodes)
+		rootNode := nodeMap[rootBlock.Cid.String()]
+		assert.Equal(tb, uint64(len("root data")), rootNode.Size)
+		assert.Equal(tb, []string{child1CID.String(), child2CID.String()}, childCIDs(rootNode))
+
+		assert.Equal(tb, uint64(len(child1Data)), nodeMap[child1CID.String()].Size)
+		assert.Equal(tb, uint64(len(child2Data)), nodeMap[child2CID.String()].Size)
+		assert.Empty(tb, nodeMap[child1CID.String()].Children)
+		assert.Empty(tb, nodeMap[child2CID.String()].Children)
+
+	}, ipfsTestConfig)
+}
+
+// TestMetadataStore_ResolveLocalDAG_PendingSizedBlock verifies that a block carrying a
+// size but not yet marked ready still keeps the graph unresolvable.
+func TestMetadataStore_ResolveLocalDAG_PendingSizedBlock(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		childCID := generateCid(t, "pending data")
+
+		rootBlock := createPinnedBlock(tb, ctx, "root data")
+		rootBlock.Links = []cid.Cid{childCID}
+
+		ms := newTestMetadataStore(tb, ctx)
+		pinBlocks(tb, ms, rootBlock)
+		require.NoError(tb, ctx.DB().Model(&db.IPFSBlock{}).
+			Where("cid = ?", encoding.NormalizeCid(childCID).Bytes()).
+			Update("size", 5).Error)
+		recordDecodedChildren(tb, ctx, rootBlock, []cid.Cid{childCID})
+
+		assert.Empty(tb, resolveLocalNodes(tb, ms, rootBlock.Cid), "a block awaiting its data must not be resolved locally")
+	}, ipfsTestConfig)
+}
+
+// TestMetadataStore_ResolveLocalDAG_SizelessPlaceholder verifies that a promoted
+// placeholder with no recorded size keeps the graph unresolvable.
+func TestMetadataStore_ResolveLocalDAG_SizelessPlaceholder(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		childCID := generateCid(t, "placeholder data")
+
+		rootBlock := createPinnedBlock(tb, ctx, "root data")
+		rootBlock.Links = []cid.Cid{childCID}
+
+		ms := newTestMetadataStore(tb, ctx)
+		pinBlocks(tb, ms, rootBlock)
+		require.NoError(tb, ms.MarkBlockReady(childCID, true))
+		recordDecodedChildren(tb, ctx, rootBlock, []cid.Cid{childCID})
+
+		assert.Empty(tb, resolveLocalNodes(tb, ms, rootBlock.Cid), "a block with no recorded size has nothing to account for")
 	}, ipfsTestConfig)
 }
 
