@@ -31,10 +31,10 @@ type MetadataStore interface {
 	// ordered parent→child link relationships.
 	ResolveDAG(ctx context.Context, rootCID cid.Cid) ([]core.DAGBlockNode, error)
 
-	// LocalGraphIncomplete reports whether local metadata cannot describe the whole
-	// DAG rooted at root, because a block is unsaved, its links cannot be checked,
-	// or its decoded children no longer match its recorded links.
-	LocalGraphIncomplete(ctx context.Context, root cid.Cid) (bool, error)
+	// ResolveLocalDAG returns the DAG rooted at root when local metadata describes it
+	// completely, or nil when a block is unsaved, its links cannot be checked against
+	// a decoded record, a root has no record, or children no longer match those links.
+	ResolveLocalDAG(ctx context.Context, root cid.Cid) ([]core.DAGBlockNode, error)
 }
 
 type PinnedBlock struct {

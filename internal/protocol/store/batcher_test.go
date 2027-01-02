@@ -48,8 +48,8 @@ func (m *mockBatchStore) MarkBlockReady(c cid.Cid, ready bool) error         { r
 func (m *mockBatchStore) ResolveDAG(ctx context.Context, rootCID cid.Cid) ([]core.DAGBlockNode, error) {
 	return nil, nil
 }
-func (m *mockBatchStore) LocalGraphIncomplete(ctx context.Context, root cid.Cid) (bool, error) {
-	return false, nil
+func (m *mockBatchStore) ResolveLocalDAG(ctx context.Context, root cid.Cid) ([]core.DAGBlockNode, error) {
+	return nil, nil
 }
 
 func makePinnedBlock(data string) pluginCore.PinnedBlock {

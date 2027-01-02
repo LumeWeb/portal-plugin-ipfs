@@ -437,9 +437,9 @@ func collectDAGCids(
 	}, err
 }
 
-// resolveLocalDAG returns the DAG rooted at root from local metadata only, or a
-// nil result when portal does not hold that graph so the caller walks the
-// network. Sizes are those recorded when each block was stored.
+// resolveLocalDAG returns the DAG rooted at root from local metadata only, or nil
+// when portal does not hold that graph completely so the caller walks the network.
+// Sizes are those recorded when each block was stored.
 func resolveLocalDAG(ctx context.Context, metadataStore pluginCore.MetadataStore, root cid.Cid) (*DAGCollectResult, error) {
 	if metadataStore == nil {
 		return nil, nil
@@ -449,19 +449,14 @@ func resolveLocalDAG(ctx context.Context, metadataStore pluginCore.MetadataStore
 	// portal already holds.
 	root = encoding.NormalizeCid(root)
 
-	// ResolveDAG hides blocks registered without data and Unpin removes link rows
-	// while a parent stays ready, so either gap means the local graph is partial.
-	incomplete, err := metadataStore.LocalGraphIncomplete(ctx, root)
+	// The completeness gate and the resolve it authorizes must read one snapshot.
+	// Splitting them lets a concurrent Unpin pass the gate and truncate the list.
+	nodes, err := metadataStore.ResolveLocalDAG(ctx, root)
 	if err != nil {
-		return nil, fmt.Errorf("failed to check local DAG completeness: %w", err)
+		return nil, fmt.Errorf("failed to resolve local DAG: %w", err)
 	}
-	if incomplete {
+	if len(nodes) == 0 {
 		return nil, nil
-	}
-
-	nodes, err := metadataStore.ResolveDAG(ctx, root)
-	if err != nil {
-		return nil, fmt.Errorf("failed to resolve DAG locally: %w", err)
 	}
 
 	holdsRoot := false

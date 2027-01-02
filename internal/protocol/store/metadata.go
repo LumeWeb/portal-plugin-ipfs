@@ -888,19 +888,19 @@ func (s *MetadataStoreDefault) ResolveDAG(ctx context.Context, rootCID cid.Cid) 
 	return nodes, nil
 }
 
-// LocalGraphIncomplete reports whether local metadata cannot describe the whole DAG
-// rooted at root: a block is unsaved, its links cannot be checked against a decoded
-// record, or its decoded children no longer match its recorded links.
-func (s *MetadataStoreDefault) LocalGraphIncomplete(ctx context.Context, root cid.Cid) (incomplete bool, err error) {
-	ctx, span := core.TraceMethod(ctx, "MetadataStoreDefault.LocalGraphIncomplete")
+// ResolveLocalDAG returns the DAG rooted at root when local metadata describes it
+// completely, or nil when a block is unsaved, its links cannot be checked against a
+// decoded record, a root has no record, or children no longer match those links.
+func (s *MetadataStoreDefault) ResolveLocalDAG(ctx context.Context, root cid.Cid) (nodes []core.DAGBlockNode, err error) {
+	ctx, span := core.TraceMethod(ctx, "MetadataStoreDefault.ResolveLocalDAG")
 	defer core.EndSpanWithErr(span, err)
 
 	root = encoding.NormalizeCid(root)
 
-	// Reachability ignores readiness so placeholders stay visible. Each row carries one
-	// link of a block alongside that block's decoded child list, so the whole graph is
-	// walked once; links nothing decoded can check mean the block is unverifiable.
-	const graphQuery = `WITH RECURSIVE reachable AS (
+	// Reachability ignores readiness so unsaved placeholders stay visible; UNION (not
+	// UNION ALL) dedupes by block id so a cycle cannot recurse forever. ORDER BY makes
+	// the first-seen order deterministic for callers asserting node ordering.
+	const localGraphQuery = `WITH RECURSIVE reachable AS (
 			SELECT b.id FROM ipfs_blocks b WHERE b.cid = ?
 
 			UNION
@@ -910,55 +910,68 @@ func (s *MetadataStoreDefault) LocalGraphIncomplete(ctx context.Context, root ci
 			INNER JOIN ipfs_linked_blocks lb ON lb.parent_id = r.id
 			INNER JOIN ipfs_blocks child ON child.id = lb.child_id
 		)
-		SELECT b.id, b.cid, b.ready, u.child_cid, child.cid
+		SELECT b.id, b.cid, b.size, b.ready, u.child_cid, child.cid
 		FROM reachable r
 		INNER JOIN ipfs_blocks b ON b.id = r.id
 		LEFT JOIN ipfs_unixfs_nodes u ON u.block_id = b.id
 		LEFT JOIN ipfs_linked_blocks lb ON lb.parent_id = b.id
-		LEFT JOIN ipfs_blocks child ON child.id = lb.child_id`
+		LEFT JOIN ipfs_blocks child ON child.id = lb.child_id
+		ORDER BY b.id, lb.link_index`
 
 	type blockState struct {
-		isRoot    bool
-		ready     bool
-		childCID  []byte
-		recorded  map[string]bool
-		linkCount int
+		nodeCID    cid.Cid
+		size       uint64
+		isRoot     bool
+		ready      bool
+		childCID   []byte // decoded child list from ipfs_unixfs_nodes; nil with no record
+		recorded   map[string]cid.Cid
+		childOrder []string
 	}
 
 	states := make(map[uint64]*blockState)
+	var orderedIDs []uint64
 
 	if err = db.RetryableTransaction(ctx, s.db, func(tx *gorm.DB) *gorm.DB {
-		result := tx.Raw(graphQuery, root.Bytes())
+		result := tx.Raw(localGraphQuery, root.Bytes())
 		if result.Error != nil {
-			_ = tx.AddError(result.Error)
+			_ = tx.AddError(fmt.Errorf("failed to query local graph: %w", result.Error))
 			return tx
 		}
 
-		scanRows, scanErr := result.Rows()
-		if scanErr != nil {
-			_ = tx.AddError(scanErr)
+		rows, rowsErr := result.Rows()
+		if rowsErr != nil {
+			_ = tx.AddError(rowsErr)
 			return tx
 		}
-		defer scanRows.Close()
+		defer rows.Close()
 
-		for scanRows.Next() {
+		for rows.Next() {
 			var blockID uint64
 			var blockCID []byte
+			var size uint64
 			var ready bool
 			var childCID []byte
 			var linkedCID []byte
-			if rowErr := scanRows.Scan(&blockID, &blockCID, &ready, &childCID, &linkedCID); rowErr != nil {
-				_ = tx.AddError(rowErr)
+			if rowErr := rows.Scan(&blockID, &blockCID, &size, &ready, &childCID, &linkedCID); rowErr != nil {
+				_ = tx.AddError(fmt.Errorf("failed to scan local graph row: %w", rowErr))
 				return tx
 			}
 
 			state := states[blockID]
 			if state == nil {
+				nodeCID, castErr := cid.Cast(blockCID)
+				if castErr != nil {
+					_ = tx.AddError(fmt.Errorf("failed to cast block CID: %w", castErr))
+					return tx
+				}
 				state = &blockState{
+					nodeCID:  nodeCID,
+					size:     size,
 					isRoot:   bytes.Equal(blockCID, root.Bytes()),
-					recorded: make(map[string]bool),
+					recorded: make(map[string]cid.Cid),
 				}
 				states[blockID] = state
+				orderedIDs = append(orderedIDs, blockID)
 			}
 
 			state.ready = ready
@@ -969,60 +982,76 @@ func (s *MetadataStoreDefault) LocalGraphIncomplete(ctx context.Context, root ci
 			if linkedCID != nil {
 				linked, castErr := cid.Cast(linkedCID)
 				if castErr != nil {
-					_ = tx.AddError(fmt.Errorf("failed to parse linked CID: %w", castErr))
+					_ = tx.AddError(fmt.Errorf("failed to cast linked CID: %w", castErr))
 					return tx
 				}
-
-				if !state.recorded[encoding.NormalizeCid(linked).String()] {
-					state.recorded[encoding.NormalizeCid(linked).String()] = true
-					state.linkCount++
+				key := encoding.NormalizeCid(linked).String()
+				if _, dup := state.recorded[key]; !dup {
+					state.recorded[key] = linked
+					state.childOrder = append(state.childOrder, key)
 				}
 			}
 		}
 
-		if rowsErr := scanRows.Err(); rowsErr != nil {
+		if rowsErr := rows.Err(); rowsErr != nil {
 			_ = tx.AddError(rowsErr)
 		}
 		return tx
 	}); err != nil {
-		return false, fmt.Errorf("failed to inspect local graph: %w", err)
+		return nil, fmt.Errorf("failed to resolve local DAG: %w", err)
 	}
 
-	for _, state := range states {
+	for _, id := range orderedIDs {
+		state := states[id]
+
 		if !state.ready {
-			return true, nil
+			return nil, nil
 		}
 
 		if len(state.childCID) == 0 {
-			// Links with nothing decoded behind them cannot be verified, and neither
-			// can a root left without links or a record saying what it linked to.
-			if state.linkCount > 0 || state.isRoot {
-				return true, nil
+			// Links with no decoded record behind them cannot be verified, and a root
+			// without links or a record has nothing to check it against.
+			if len(state.recorded) > 0 || state.isRoot {
+				return nil, nil
 			}
 			continue
 		}
 
-		var children []cid.Cid
-		if jsonErr := json.Unmarshal(state.childCID, &children); jsonErr != nil {
-			return false, fmt.Errorf("failed to decode recorded children: %w", jsonErr)
+		var declared []cid.Cid
+		if jsonErr := json.Unmarshal(state.childCID, &declared); jsonErr != nil {
+			return nil, fmt.Errorf("failed to decode recorded children: %w", jsonErr)
 		}
 
-		claimed := make(map[string]bool, len(children))
-		for _, child := range children {
+		claimed := make(map[string]bool, len(declared))
+		for _, child := range declared {
 			claimed[encoding.NormalizeCid(child).String()] = true
 		}
 
-		if len(state.recorded) != len(claimed) {
-			return true, nil
+		if len(claimed) != len(state.recorded) {
+			return nil, nil
 		}
 		for childKey := range claimed {
-			if !state.recorded[childKey] {
-				return true, nil
+			if _, ok := state.recorded[childKey]; !ok {
+				return nil, nil
 			}
 		}
 	}
 
-	return false, nil
+	nodes = make([]core.DAGBlockNode, 0, len(orderedIDs))
+	for _, id := range orderedIDs {
+		state := states[id]
+		children := make([]cid.Cid, 0, len(state.childOrder))
+		for _, key := range state.childOrder {
+			children = append(children, state.recorded[key])
+		}
+		nodes = append(nodes, core.DAGBlockNode{
+			CID:      state.nodeCID,
+			Size:     state.size,
+			Children: children,
+		})
+	}
+
+	return nodes, nil
 }
 
 func (s *MetadataStoreDefault) ProcessMissingUnixFSNames(ctx context.Context, cids []cid.Cid) error {

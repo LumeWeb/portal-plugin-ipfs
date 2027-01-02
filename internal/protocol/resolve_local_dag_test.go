@@ -30,8 +30,7 @@ func TestResolveLocalDAG_HoldsRoot(t *testing.T) {
 	storedRoot := encoding.NormalizeCid(root)
 
 	mockStore := mocks.NewMockMetadataStore(t)
-	mockStore.EXPECT().LocalGraphIncomplete(mock.Anything, storedRoot).Return(false, nil).Once()
-	mockStore.EXPECT().ResolveDAG(mock.Anything, storedRoot).Return([]core.DAGBlockNode{
+	mockStore.EXPECT().ResolveLocalDAG(mock.Anything, storedRoot).Return([]core.DAGBlockNode{
 		{CID: encoding.NormalizeCid(root), Size: 100},
 		{CID: encoding.NormalizeCid(child), Size: 50},
 	}, nil).Once()
@@ -50,7 +49,7 @@ func TestResolveLocalDAG_PartialGraph(t *testing.T) {
 	root := decodeCID(t, "QmXoypizjW3WknFiJnKLwHCnL72vedxjQkDDP1mXWo6uco")
 
 	mockStore := mocks.NewMockMetadataStore(t)
-	mockStore.EXPECT().LocalGraphIncomplete(mock.Anything, encoding.NormalizeCid(root)).Return(true, nil).Once()
+	mockStore.EXPECT().ResolveLocalDAG(mock.Anything, encoding.NormalizeCid(root)).Return(nil, nil).Once()
 
 	result, err := resolveLocalDAG(context.Background(), mockStore, root)
 	require.NoError(t, err)
@@ -64,8 +63,7 @@ func TestResolveLocalDAG_RootNotHeld(t *testing.T) {
 	other := decodeCID(t, "QmP68x398CKjjKSYHaqJr9iJdksM6TRTckhtcfw6HANt2F")
 
 	mockStore := mocks.NewMockMetadataStore(t)
-	mockStore.EXPECT().LocalGraphIncomplete(mock.Anything, encoding.NormalizeCid(root)).Return(false, nil).Once()
-	mockStore.EXPECT().ResolveDAG(mock.Anything, encoding.NormalizeCid(root)).Return([]core.DAGBlockNode{
+	mockStore.EXPECT().ResolveLocalDAG(mock.Anything, encoding.NormalizeCid(root)).Return([]core.DAGBlockNode{
 		{CID: other, Size: 10},
 	}, nil).Once()
 
@@ -80,8 +78,7 @@ func TestResolveLocalDAG_StoreError(t *testing.T) {
 	root := decodeCID(t, "QmXoypizjW3WknFiJnKLwHCnL72vedxjQkDDP1mXWo6uco")
 
 	mockStore := mocks.NewMockMetadataStore(t)
-	mockStore.EXPECT().LocalGraphIncomplete(mock.Anything, encoding.NormalizeCid(root)).Return(false, nil).Once()
-	mockStore.EXPECT().ResolveDAG(mock.Anything, encoding.NormalizeCid(root)).Return(nil, errors.New("db down")).Once()
+	mockStore.EXPECT().ResolveLocalDAG(mock.Anything, encoding.NormalizeCid(root)).Return(nil, errors.New("db down")).Once()
 
 	result, err := resolveLocalDAG(context.Background(), mockStore, root)
 	require.Nil(t, result)
