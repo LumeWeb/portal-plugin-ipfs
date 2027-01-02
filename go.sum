@@ -996,6 +996,8 @@ go.lumeweb.com/portal v0.5.2-0.20261230024322-6eaa0b47b348 h1:/ZjD9YIQj/oHVPhvnH
 go.lumeweb.com/portal v0.5.2-0.20261230024322-6eaa0b47b348/go.mod h1:na3qKI20V057n4OrbkBHV1pPJ/7bT0lD35qN4WKOKaI=
 go.lumeweb.com/portal v0.5.2-0.20261230080328-39947a923dae h1:fGRwtf0BnA/8JzllAD/oP5UFSR7r6kNPVeHs5Y3+6JI=
 go.lumeweb.com/portal v0.5.2-0.20261230080328-39947a923dae/go.mod h1:na3qKI20V057n4OrbkBHV1pPJ/7bT0lD35qN4WKOKaI=
+go.lumeweb.com/portal v0.5.2-0.20261231021109-e52729ddd58b h1:Pcj9aNXCjSNLuk8/aF4aRHYK8LmHIbjY5qP7asUFjzE=
+go.lumeweb.com/portal v0.5.2-0.20261231021109-e52729ddd58b/go.mod h1:na3qKI20V057n4OrbkBHV1pPJ/7bT0lD35qN4WKOKaI=
 go.lumeweb.com/portal-middleware v0.3.8 h1:wFY9JSkHLMr7IIYdLbkaBi0i9pKy+j/dwT8bRu8hirY=
 go.lumeweb.com/portal-middleware v0.3.8/go.mod h1:Yn9ZsFy5n3x2jUJ085M9B/aoZ+ANQV5QD/MAE0BpJXo=
 go.lumeweb.com/portal-plugin-core v0.1.0 h1:bHHJ7oZrBKmBvdUFutr3Dx6FdwvSg/ZeF33QaRM0DKU=

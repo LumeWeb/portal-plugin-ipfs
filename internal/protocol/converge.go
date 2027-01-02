@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/ipfs/go-cid"
+	"github.com/samber/lo"
 	"go.lumeweb.com/portal-plugin-ipfs/internal"
 	"go.lumeweb.com/portal/core"
 	"go.uber.org/zap"
@@ -11,7 +12,7 @@ import (
 
 // ConvergePinnedBlocks registers locally-stored blocks into the pinning user's
 // shared space so membership converges for objects pinned before a renter_spaces
-// row existed. It is best-effort and non-fatal: probe misses, import failures,
+// row existed. It is best-effort and non-fatal: a failed batch probe, import failures,
 // and missing services are logged and skipped, never failing the pin. Exported
 // for direct testing under internal/protocol/tests.
 func ConvergePinnedBlocks(ctx context.Context, proto core.StorageProtocol, userID uint, cids []cid.Cid) error {
@@ -35,25 +36,39 @@ func ConvergePinnedBlocks(ctx context.Context, proto core.StorageProtocol, userI
 		return nil
 	}
 
-	for _, c := range cids {
-		hash := internal.NewIPFSHash(c)
-		// objectKey must match renter_objects.object_key: the B58 multihash.
-		objectKey := []byte(proto.EncodeFileName(hash))
+	hashes := lo.Map(cids, func(c cid.Cid, _ int) core.StorageHash {
+		return internal.NewIPFSHash(c)
+	})
+	// objectKey must match renter_objects.object_key: the B58 multihash.
+	objectKeys := lo.Map(hashes, func(h core.StorageHash, _ int) []byte {
+		return []byte(proto.EncodeFileName(h))
+	})
 
-		exists, err := renter.SpaceObjectExists(ctx, userID, internal.ProtocolName, objectKey)
-		if err != nil {
-			// Infrastructure failure: membership is unknown, so skip rather
-			// than import (treat as unknown, not absent).
-			coreCtx.Logger().Warn("space probe failed; skipping convergence for block",
-				zap.Stringer("cid", c), zap.Error(err))
+	exists, err := renter.ObjectsExistInSpace(ctx, userID, internal.ProtocolName, objectKeys)
+	if err != nil {
+		// Wholesale probe failure: membership is unknown for every block, so
+		// converge nothing rather than guess (unknown, not absent).
+		coreCtx.Logger().Warn("space batch probe failed; skipping convergence",
+			zap.Int("count", len(cids)), zap.Error(err))
+		return nil
+	}
+
+	if len(exists) != len(objectKeys) {
+		// Verdicts must parallel objectKeys; a mismatch is as unknown as an
+		// error, so skip rather than index out of range or guess.
+		coreCtx.Logger().Warn("space batch probe verdict count mismatch; skipping convergence",
+			zap.Int("expected", len(objectKeys)), zap.Int("got", len(exists)))
+		return nil
+	}
+
+	for i, c := range cids {
+		if exists[i] {
 			continue
 		}
-		if exists {
-			continue
-		}
-
-		// ImportObject is idempotent, so a racing probe miss simply re-imports without duplicating membership or quota.
-		if err := storageSvc.ImportObject(ctx, userID, proto, hash); err != nil {
+		// ImportObject is idempotent, so a per-key miss — including a lookup
+		// error the batch collapses to absent — re-imports without duplicating
+		// membership or quota.
+		if err := storageSvc.ImportObject(ctx, userID, proto, hashes[i]); err != nil {
 			if core.IsRenterErrorType(err, core.ErrKeyRenterObjectNotImportable) {
 				coreCtx.Logger().Debug("block not importable into space; skipping",
 					zap.Stringer("cid", c))
